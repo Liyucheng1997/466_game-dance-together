@@ -1,614 +1,868 @@
-import { Stage } from './scene/stage.js';
-import { DANCERS } from './scene/character.js';
+import './ui/style.css';
+import { Stage, QUALITY } from './scene/stage.js';
 import { AudioPlayer } from './audio/player.js';
-import { renderSong } from './audio/arranger.js';
-import { SONGS, songStars } from './audio/songs.js';
 import { Game } from './game/game.js';
+import { BeatMap, buildChart, chartLevel } from './game/chart.js';
 import { HUD } from './ui/hud.js';
+import { SONGS, songById, VENUE_NAME, MODES, DIFFS } from './data/songs.js';
+import { DANCERS, dancerById, LOOK_PRICE } from './data/dancers.js';
+import { save, commit, levelOf, bestKey, owns, ACHS, checkAch } from './core/store.js';
 
-// ---------------------------------------------------------------- 存档
-const store = {
-  get(k, d) {
-    try {
-      const v = localStorage.getItem('beatstar.' + k);
-      return v === null ? d : JSON.parse(v);
-    } catch (e) {
-      return d;
-    }
-  },
-  set(k, v) {
-    try {
-      localStorage.setItem('beatstar.' + k, JSON.stringify(v));
-    } catch (e) { /* 忽略 */ }
-  },
-};
-
-const settings = Object.assign(
-  { master: 0.9, music: 0.85, sfx: 0.55, offset: 0, speed: 1, quality: 'high', dancer: 'seri', mode: 'classic', diff: 'normal', song: 'starlight' },
-  store.get('settings', {}),
-);
-const saveSettings = () => store.set('settings', settings);
-
-// ---------------------------------------------------------------- 初始化
-const stage = new Stage(document.getElementById('gl'), settings.quality);
-const hud = new HUD(document.getElementById('hud'));
-const ui = document.getElementById('ui');
-let player = null;
-let game = null;
-let screen = 'title';
-let bgm = null; // { song, meta } 正在循环播放的预览
-let previewToken = 0;
-
-function dancerById(id) {
-  return DANCERS.find((d) => d.id === id) || DANCERS[0];
-}
-function applyDancers() {
-  const main = dancerById(settings.dancer);
-  const others = DANCERS.filter((d) => d.id !== main.id);
-  stage.setDancers([main, others[0], others[1]]);
-  for (const d of stage.dancers) d.ctrl.play('idle', 0, 0.01);
-}
-applyDancers();
-const firstSong = SONGS.find((s) => s.id === settings.song) || SONGS[0];
-stage.setColors(firstSong.color, firstSong.color2);
-
-// ---------------------------------------------------------------- 工具
-const h = (html) => {
+const S = save.settings;
+const B = import.meta.env.BASE_URL;
+const $ = (q, r = document) => r.querySelector(q);
+const $$ = (q, r = document) => [...r.querySelectorAll(q)];
+const h = (s) => {
   const t = document.createElement('template');
-  t.innerHTML = html.trim();
+  t.innerHTML = s.trim();
   return t.content.firstElementChild;
 };
-const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
-function sfx(name) {
-  if (player) player.sfx(name);
-}
-function show(el) {
-  ui.innerHTML = '';
-  ui.appendChild(el);
-}
-function bestKey(song, mode, diff) {
-  return `best.${song}.${mode}.${diff}`;
-}
+const ui = $('#ui');
+const touch = matchMedia('(pointer: coarse)').matches;
+const q = new URLSearchParams(location.search);
+const DEV = import.meta.env.DEV;
 
+const stage = new Stage($('#gl'), S.quality);
+const hud = new HUD($('#hud'));
+let player = null;
+let game = null;
+let screen = 'boot';
+let bgm = null; // { song, bm }
+let token = 0;
+const maps = new Map();
+
+// ------------------------------------------------------------ 工具
+const sfx = (n, v) => player && player.sfx(n, v);
+const look = (id) => save.looks[id] || 0;
+const portrait = (id, k = look(id)) => `${B}ui/${id}_${k}.webp`;
+const cover = (id) => `${B}ui/cover_${id}.webp`;
+const fmt = (n) => Math.round(n).toLocaleString('en-US');
+
+function show(el, name) {
+  screen = name;
+  const old = ui.firstElementChild;
+  if (old) {
+    old.classList.add('leave');
+    old.style.pointerEvents = 'none';
+    setTimeout(() => old.remove(), 240);
+  }
+  ui.appendChild(el);
+  hoverSfx(el);
+  const f = $('[data-focus]', el);
+  if (f) f.focus({ preventScroll: true });
+}
+function hoverSfx(el) {
+  $$('button', el).forEach((b) => b.addEventListener('pointerenter', (e) => e.pointerType === 'mouse' && sfx('hover')));
+}
+function modal(html, cls = '') {
+  const m = h(`<div class="modal"><div class="sheet ${cls}">${html}</div></div>`);
+  ui.appendChild(m);
+  hoverSfx(m);
+  m.close = () => {
+    m.classList.add('leave');
+    setTimeout(() => m.remove(), 180);
+  };
+  m.addEventListener('pointerdown', (e) => {
+    if (e.target === m && !m.dataset.lock) {
+      sfx('back');
+      m.close();
+    }
+  });
+  return m;
+}
+function toast(html) {
+  const t = h(`<div class="toast">${html}</div>`);
+  $('#toasts').appendChild(t);
+  setTimeout(() => t.classList.add('out'), 3200);
+  setTimeout(() => t.remove(), 3700);
+}
+function wallet() {
+  const l = levelOf(save.xp);
+  return `<div class="wallet"><div class="lv"><b>${l.lv}</b><span>舞台等级</span><i><u style="width:${(l.cur / l.need) * 100}%"></u></i></div><div class="coin"><em></em><b>${fmt(save.coins)}</b></div></div>`;
+}
+function castFor(mainId = S.dancer) {
+  return [mainId, ...DANCERS.map((d) => d.id).filter((x) => x !== mainId)].map((id) => ({ id, look: look(id) }));
+}
 async function ensurePlayer() {
   if (!player) {
     player = new AudioPlayer();
-    player.setVolumes(settings.master, settings.music, settings.sfx);
+    player.setVolumes(S.master, S.music, S.sfx);
   }
   await player.resume();
 }
+function applySong(song) {
+  stage.setVenue(song.venue);
+  stage.setColors(...song.colors);
+}
+async function getMap(id) {
+  if (!maps.has(id)) maps.set(id, fetch(`${B}songs/${id}.json`).then((r) => r.json()));
+  return maps.get(id);
+}
 
-// 循环播放歌曲高潮段作为背景音乐
-async function playPreview(song, onProgress) {
-  const token = ++previewToken;
+// 菜单音乐：循环播放第一段副歌
+async function preview(song) {
+  const my = ++token;
   await ensurePlayer();
-  const res = await renderSong(song, onProgress);
-  if (token !== previewToken || game) return res;
-  const meta = res.meta;
-  const drop = meta.sections.find((s) => s.type === 'drop') || meta.sections[1];
-  const ls = meta.lead + drop.startBeat * meta.spb;
-  const le = ls + Math.min(drop.bars, 8) * 4 * meta.spb;
-  if (player.src) player.fadeOut(0.35);
-  player.play(res.buffer, ls, 0.05, { loop: true, loopStart: ls, loopEnd: le, fadeIn: 0.6 });
-  bgm = { song, meta };
-  stage.setColors(song.color, song.color2);
-  return res;
+  if (bgm && bgm.song.id === song.id && player.src) return;
+  const { buffer, map } = await player.load(song.id);
+  if (my !== token || game) return;
+  const bm = new BeatMap(map);
+  const c = map.sections.find((s) => s.type === 'chorus') || map.sections[1];
+  const a = bm.time(c.beat);
+  const b = bm.time(Math.min(bm.n - 1, c.beat + 32));
+  player.fadeOut(0.3);
+  player.play(buffer, a, 0.06, { loop: [a, b], fadeIn: 0.7 });
+  bgm = { song, bm };
 }
 
-function stopPreview() {
-  previewToken++;
-  if (player) player.fadeOut(0.4);
-  bgm = null;
-}
-
-// ---------------------------------------------------------------- 标题
-function titleScreen() {
-  screen = 'title';
-  stage.setMode('menu');
-  const el = h(`
-  <div class="screen title">
-    <div class="logo">
-      <div class="logo-main">星律舞团</div>
-      <div class="logo-sub">BEATSTAR · DANCE RHYTHM STAGE</div>
-    </div>
-    <button class="btn-start pulse">点击进入舞台</button>
-    <div class="title-tip">方向键 + 空格键 · 跟着节拍尽情舞动</div>
-    <div class="credits">全部音乐为浏览器实时合成 · 曲库为公有领域古典名曲改编与原创曲目</div>
+// ------------------------------------------------------------ 标题
+function title() {
+  stage.setMode('title');
+  const el = h(`<div class="scr title" role="button" tabindex="0" data-focus>
+    <div class="logo"><div class="l1"><i>星</i><i>律</i><i>舞</i><i>团</i></div><div class="l2">BEATSTAR</div></div>
+    <div class="press"><span>${touch ? '轻触屏幕' : '点击或按任意键'}</span><b>开始演出</b></div>
+    <button class="cred" data-a="cred">素材与授权</button>
   </div>`);
-  el.querySelector('.btn-start').onclick = async () => {
+  let gone = false;
+  const go = async (e) => {
+    if (gone || (e.target.closest && e.target.closest('.cred')) || $('.modal')) return;
+    gone = true;
+    removeEventListener('keydown', go);
     await ensurePlayer();
-    sfx('ui');
+    sfx('start');
+    stage.flash = 0.35;
+    stage.punch = 1;
     lobby();
-    playPreview(SONGS.find((s) => s.id === 'starlight'));
+    preview(songById(S.song));
   };
-  show(el);
+  el.addEventListener('pointerup', go);
+  addEventListener('keydown', go);
+  $('.cred', el).onclick = (e) => {
+    e.stopPropagation();
+    credits();
+  };
+  show(el, 'title');
 }
 
-// ---------------------------------------------------------------- 大厅
+function credits() {
+  const m = modal(`<h2>素材与授权</h2><div class="prose">
+    <p><b>舞蹈动作</b> AIST++ Dance Motion Dataset（Google LLC），CC BY 4.0。R. Li, S. Yang, D. A. Ross, A. Kanazawa, <i>AI Choreographer</i>, ICCV 2021；原始舞蹈来自 AIST Dance Video Database。本作做了骨骼重定向、去抖、锁脚与按拍重采样。</p>
+    <p><b>角色</b> 基于 VRoid Studio 的 CC0 样例模型改造，服装图案、发色、瞳色与发光纹路为本作重绘。</p>
+    <p><b>音乐</b> 八首歌曲的词由本作创作，曲与演唱由本地运行的 ACE-Step 1.5（MIT）生成。</p>
+    <p><b>字体</b> Noto Sans SC，SIL Open Font License 1.1。</p>
+    <p><b>引擎</b> three.js、@pixiv/three-vrm，均为 MIT。</p></div>
+    <button class="btn big" data-x>知道了</button>`);
+  $('[data-x]', m).onclick = () => m.close();
+}
+
+// ------------------------------------------------------------ 大厅
 function lobby() {
-  screen = 'lobby';
-  stage.setMode('select');
-  const d = dancerById(settings.dancer);
-  const el = h(`
-  <div class="screen lobby">
-    <div class="panel side">
-      <div class="logo small"><div class="logo-main">星律舞团</div><div class="logo-sub">BEATSTAR</div></div>
-      <div class="profile">
-        <div class="avatar" style="--c:${d.outfit.accent}">${esc(d.name[0])}</div>
-        <div><div class="pname">${esc(d.name)} <span>${esc(d.en)}</span></div><div class="pdesc">${esc(d.desc)}</div></div>
-      </div>
-      <button class="menu-btn primary" data-a="songs"><b>开始游戏</b><span>选择歌曲与模式</span></button>
-      <button class="menu-btn" data-a="dancers"><b>舞者</b><span>挑选你的舞者</span></button>
-      <button class="menu-btn" data-a="settings"><b>设置</b><span>音量 · 延迟校准 · 画质</span></button>
-      <button class="menu-btn" data-a="help"><b>玩法说明</b><span>两种模式怎么玩</span></button>
-    </div>
+  stage.setMode('lobby');
+  stage.applyForm('v');
+  const D = dancerById(S.dancer);
+  const el = h(`<div class="scr lobby">
+    <header>${wallet()}</header>
+    <div class="logo sm"><div class="l1"><i>星</i><i>律</i><i>舞</i><i>团</i></div></div>
+    <nav>
+      <button data-a="play" class="go" data-focus><b>开演</b><span>8 首原创歌曲，4 座场馆</span></button>
+      <button data-a="cast"><b>舞者</b><span>${D.name} · ${D.tag}</span></button>
+      <button data-a="ach"><b>成就</b><span>${Object.keys(save.ach).length} / ${ACHS.length}</span></button>
+      <button data-a="help"><b>玩法</b><span>三种模式</span></button>
+      <button data-a="set"><b>设置</b><span>音量、校准、画质</span></button>
+    </nav>
+    <div class="now"><i></i><div><small>正在播放</small><b></b></div></div>
   </div>`);
-  el.querySelectorAll('[data-a]').forEach((b) => {
-    b.onmouseenter = () => sfx('click');
-    b.onclick = () => {
-      sfx('ui');
-      const a = b.dataset.a;
-      if (a === 'songs') songSelect();
-      if (a === 'dancers') dancerSelect();
-      if (a === 'settings') settingsModal();
-      if (a === 'help') helpModal();
-    };
-  });
-  show(el);
-  for (const x of stage.dancers) x.ctrl.play(x.main ? 'groove' : 'idle', stage.beat, 0.5);
-}
-
-// ---------------------------------------------------------------- 舞者选择
-function dancerSelect() {
-  screen = 'dancers';
-  stage.setMode('dress');
-  const el = h(`
-  <div class="screen dancers">
-    <div class="panel side">
-      <div class="head"><button class="back">‹ 返回</button><h2>选择舞者</h2></div>
-      <div class="dancer-list"></div>
-      <div class="dancer-detail"></div>
-      <div class="move-test">
-        <div class="label">动作预览</div>
-        <div class="chips"></div>
-      </div>
-    </div>
-  </div>`);
-  const list = el.querySelector('.dancer-list');
-  const detail = el.querySelector('.dancer-detail');
-  const renderList = () => {
-    list.innerHTML = '';
-    for (const d of DANCERS) {
-      const c = h(`<button class="dancer-card ${d.id === settings.dancer ? 'on' : ''}" style="--c:${d.outfit.accent};--h:${d.hair.color}">
-        <div class="swatch"><i style="background:${d.hair.color}"></i><i style="background:${d.outfit.jacket || d.outfit.top}"></i><i style="background:${d.outfit.skirt || d.outfit.pants}"></i></div>
-        <div class="dn">${esc(d.name)}<span>${esc(d.en)}</span></div></button>`);
-      c.onclick = () => {
-        if (settings.dancer === d.id) return;
-        sfx('ui');
-        settings.dancer = d.id;
-        saveSettings();
-        applyDancers();
-        for (const x of stage.dancers) x.ctrl.play(x.main ? 'heart' : 'idle', stage.beat, 0.3);
-        renderList();
-      };
-      list.appendChild(c);
-    }
-    const d = dancerById(settings.dancer);
-    detail.innerHTML = `<div class="dname">${esc(d.name)} <span>${esc(d.en)}</span></div><p>${esc(d.desc)}</p>`;
-  };
-  renderList();
-  const moves = [['groove', '律动'], ['sidestep', '侧步拍手'], ['point', '指天'], ['wave', '波浪'], ['robot', '机械舞'], ['runningman', '奔跑者'], ['spin', '旋转'], ['jumpclap', '跳跃'], ['hiproll', '扭胯'], ['shuffle', '曳步'], ['bodyroll', '身体波浪'], ['heart', '比心']];
-  const chips = el.querySelector('.chips');
-  for (const [k, n] of moves) {
-    const c = h(`<button class="chip">${n}</button>`);
-    c.onclick = () => {
-      sfx('click');
-      stage.main.ctrl.play(k, stage.beat, 0.4);
-    };
-    chips.appendChild(c);
-  }
-  el.querySelector('.back').onclick = () => {
-    sfx('uiBack');
-    lobby();
-  };
-  show(el);
-}
-
-// ---------------------------------------------------------------- 选歌
-function songSelect() {
-  screen = 'songs';
-  stage.setMode('select');
-  const el = h(`
-  <div class="screen songs">
-    <div class="panel side wide">
-      <div class="head"><button class="back">‹ 返回</button><h2>选择歌曲</h2></div>
-      <div class="song-list"></div>
-    </div>
-    <div class="panel detail-panel">
-      <div class="sd"></div>
-      <div class="opt-group"><div class="label">模式</div>
-        <div class="seg" data-k="mode">
-          <button data-v="classic">经典模式<small>输入箭头序列 + 空格踩点</small></button>
-          <button data-v="rhythm">节奏模式<small>音符滚动到圆圈时按键</small></button>
-        </div>
-      </div>
-      <div class="opt-group"><div class="label">难度</div>
-        <div class="seg three" data-k="diff">
-          <button data-v="easy">简单</button><button data-v="normal">普通</button><button data-v="hard">困难</button>
-        </div>
-      </div>
-      <div class="best"></div>
-      <button class="btn-go">开 始 跳 舞</button>
-    </div>
-  </div>`);
-  const list = el.querySelector('.song-list');
-  const sd = el.querySelector('.sd');
-  const best = el.querySelector('.best');
-  const updateBest = () => {
-    const b = store.get(bestKey(settings.song, settings.mode, settings.diff), null);
-    best.innerHTML = b ? `最高纪录 <b>${b.score}</b> <span class="grade-s g-${b.grade}">${b.grade}</span>` : '暂无纪录';
-  };
-  const renderDetail = () => {
-    const s = SONGS.find((x) => x.id === settings.song) || SONGS[0];
-    const stars = songStars(s);
-    sd.innerHTML = `
-      <div class="cover" style="--c1:${s.color};--c2:${s.color2}"><div class="eq"><i></i><i></i><i></i><i></i><i></i></div></div>
-      <div class="st">${esc(s.title)}</div><div class="ss">${esc(s.sub)}</div>
-      <div class="meta"><span>BPM ${s.bpm}</span><span>${'★'.repeat(Math.ceil(stars / 2))}${'☆'.repeat(5 - Math.ceil(stars / 2))}</span></div>
-      <div class="art">${esc(s.artist)}<br><small>${esc(s.license)}</small></div>
-      <div class="loading-bar"><i></i></div>`;
-    updateBest();
-  };
-  const renderList = () => {
-    list.innerHTML = '';
-    for (const s of SONGS) {
-      const c = h(`<button class="song-card ${s.id === settings.song ? 'on' : ''}" style="--c1:${s.color};--c2:${s.color2}">
-        <div class="sc-title">${esc(s.title)}</div>
-        <div class="sc-sub">${esc(s.sub)}</div>
-        <div class="sc-meta"><span>BPM ${s.bpm}</span><span>${s.license === '原创曲目' ? '原创' : '古典改编'}</span><span class="lv">Lv.${songStars(s)}</span></div>
-      </button>`);
-      c.onclick = () => {
-        if (settings.song === s.id) return;
-        sfx('click');
-        settings.song = s.id;
-        saveSettings();
-        renderList();
-        renderDetail();
-        loadPreview();
-      };
-      list.appendChild(c);
-    }
-  };
-  const loadPreview = () => {
-    const s = SONGS.find((x) => x.id === settings.song);
-    const bar = sd.querySelector('.loading-bar');
-    bar.classList.add('on');
-    playPreview(s, (p) => {
-      const i = bar.querySelector('i');
-      if (i) i.style.width = p * 100 + '%';
-    }).then(() => bar.classList.remove('on'));
-  };
-  el.querySelectorAll('.seg').forEach((seg) => {
-    const k = seg.dataset.k;
-    const upd = () => seg.querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.v === settings[k]));
-    seg.querySelectorAll('button').forEach((b) => {
-      b.onclick = () => {
-        sfx('click');
-        settings[k] = b.dataset.v;
-        saveSettings();
-        upd();
-        updateBest();
-      };
-    });
-    upd();
-  });
-  el.querySelector('.back').onclick = () => {
-    sfx('uiBack');
-    lobby();
-  };
-  el.querySelector('.btn-go').onclick = () => {
+  const A = { play: songs, cast: dancers, ach: achievements, help: () => help(), set: settings };
+  $$('[data-a]', el).forEach((b) => (b.onclick = () => {
     sfx('ui');
-    startGame();
+    A[b.dataset.a]();
+  }));
+  const s = songById(S.song);
+  $('.now b', el).textContent = s.title;
+  show(el, 'lobby');
+  menuDance();
+}
+function menuDance() {
+  stage.dancers.forEach((d) => {
+    d.state.setLoop(dancerById(d.dancer.id).loop, 0.8);
+    d.state.sadTo = 0;
+    d.dancer.baseMood = 'smile';
+    d.dancer.setHands('relax');
+  });
+}
+
+// ------------------------------------------------------------ 选歌
+function songs() {
+  stage.setMode('songs');
+  menuDance();
+  const el = h(`<div class="scr songs">
+    <header><button class="back">返回</button><h1>选择曲目</h1>${wallet()}</header>
+    <div class="list" role="listbox" aria-label="歌曲"></div>
+    <section class="card">
+      <div class="cov"><img alt=""><div class="ln"></div></div>
+      <div class="inf"><h2></h2><p class="en"></p><ul class="tags"></ul></div>
+      <div class="pick modes"></div>
+      <div class="pick diffs"></div>
+      <div class="best"></div>
+      <button class="btn go big" data-go>开演</button>
+    </section></div>`);
+  const list = $('.list', el);
+  SONGS.forEach((s, i) => {
+    const b = h(`<button role="option" style="--a:${s.colors[0]};--b:${s.colors[1]};--i:${i}"><img src="${cover(s.id)}" alt="" loading="lazy"><span><b>${s.title}</b><small>${s.style} · ${s.bpm} BPM</small></span><em></em></button>`);
+    b.dataset.id = s.id;
+    b.onclick = () => {
+      if (S.song === s.id) return;
+      sfx('key');
+      choose(s.id);
+    };
+    list.appendChild(b);
+  });
+  const pick = (box, obj, key, fn) => {
+    box.innerHTML = '';
+    for (const [k, v] of Object.entries(obj)) {
+      const b = h(`<button data-v="${k}">${fn(k, v)}</button>`);
+      b.onclick = () => {
+        if (S[key] === k) return;
+        sfx('key');
+        S[key] = k;
+        commit();
+        refresh();
+      };
+      box.appendChild(b);
+    }
   };
-  renderList();
-  renderDetail();
-  show(el);
-  if (!bgm || bgm.song.id !== settings.song) loadPreview();
+  pick($('.modes', el), MODES, 'mode', (k, v) => `<b>${v.name}</b><small>${v.desc}</small>`);
+  pick($('.diffs', el), DIFFS, 'diff', (k, v) => `<b>${v}</b><i></i>`);
+  async function refresh() {
+    const s = songById(S.song);
+    $$('.list button', el).forEach((b) => {
+      const on = b.dataset.id === s.id;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-selected', on);
+      const r = save.best[bestKey(b.dataset.id, S.mode, S.diff)];
+      $('em', b).textContent = r ? r.grade : '';
+      $('em', b).className = r ? 'g-' + r.grade[0] : '';
+      if (on) b.scrollIntoView({ block: 'nearest' });
+    });
+    for (const [c, k] of [['.modes', 'mode'], ['.diffs', 'diff']]) $$(c + ' button', el).forEach((b) => b.classList.toggle('on', b.dataset.v === S[k]));
+    const card = $('.card', el);
+    card.style.setProperty('--a', s.colors[0]);
+    card.style.setProperty('--b', s.colors[1]);
+    const im = $('.cov img', el);
+    if (!im.src.endsWith(cover(s.id))) {
+      im.src = cover(s.id);
+      card.classList.remove('swap');
+      void card.offsetWidth;
+      card.classList.add('swap');
+    }
+    $('.ln', el).textContent = s.line;
+    $('h2', el).textContent = s.title;
+    $('.en', el).textContent = s.en;
+    $('.tags', el).innerHTML = [VENUE_NAME[s.venue], s.style, s.bpm + ' BPM'].map((x) => `<li>${x}</li>`).join('');
+    const r = save.best[bestKey(s.id, S.mode, S.diff)];
+    $('.best', el).innerHTML = r ? `<span>最佳</span><b>${fmt(r.score)}</b><em class="g-${r.grade[0]}">${r.grade}</em>${r.full ? '<i>全连</i>' : ''}` : '<span>还没有演出记录</span>';
+    const map = await getMap(s.id);
+    if (songById(S.song) !== s) return;
+    const bm = new BeatMap(map);
+    $$('.diffs button', el).forEach((b) => ($('i', b).textContent = chartLevel(S.mode, buildChart(S.mode, s, bm, b.dataset.v), bm)));
+  }
+  let tm;
+  function choose(id) {
+    S.song = id;
+    commit();
+    refresh();
+    clearTimeout(tm);
+    tm = setTimeout(async () => {
+      const s = songById(id);
+      if (stage.vname !== s.venue) {
+        stage.fadeTo = 1;
+        await new Promise((r) => setTimeout(r, 260));
+        applySong(s);
+        stage.fadeTo = 0;
+      } else applySong(s);
+      preview(s);
+    }, 160);
+  }
+  el.onkey = (e) => {
+    const i = SONGS.findIndex((s) => s.id === S.song);
+    if (e.code === 'ArrowDown' || e.code === 'ArrowUp') {
+      sfx('key');
+      choose(SONGS[(i + (e.code === 'ArrowDown' ? 1 : SONGS.length - 1)) % SONGS.length].id);
+      e.preventDefault();
+    } else if (e.code === 'Enter' && document.activeElement?.tagName !== 'BUTTON') play();
+  };
+  $('.back', el).onclick = () => {
+    sfx('back');
+    lobby();
+  };
+  $('[data-go]', el).onclick = () => play();
+  show(el, 'songs');
+  refresh();
+  applySong(songById(S.song));
+  preview(songById(S.song));
 }
 
-// ---------------------------------------------------------------- 开始游戏
-async function startGame() {
-  const song = SONGS.find((s) => s.id === settings.song);
-  stopPreview();
-  screen = 'loading';
-  const el = h(`<div class="screen loading"><div class="ld-title">${esc(song.title)}</div><div class="ld-sub">正在合成音乐…</div><div class="loading-bar big on"><i></i></div></div>`);
-  show(el);
-  const res = await renderSong(song, (p) => {
-    el.querySelector('i').style.width = p * 100 + '%';
-  });
-  await ensurePlayer();
-  stage.setColors(song.color, song.color2);
-  screen = 'game';
-  show(h(`<div class="screen game-ui"><button class="pause-btn" title="暂停 (Esc)">❚❚</button></div>`));
-  ui.querySelector('.pause-btn').onclick = () => pauseMenu();
-  stage.setMode('game');
-  game = new Game({
-    player, stage, song, meta: res.meta, buffer: res.buffer, mode: settings.mode, diff: settings.diff, settings,
-    onEnd: (r) => setTimeout(() => results(song, r), 600),
-  });
-  game.start();
+// ------------------------------------------------------------ 舞者与衣橱
+function dancers() {
+  let id = S.dancer;
+  stage.setMode('dress');
+  stage.zoom = false;
+  const el = h(`<div class="scr cast">
+    <header><button class="back">返回</button><h1>舞者</h1>${wallet()}</header>
+    <div class="faces" role="tablist"></div>
+    <section class="bio"></section>
+    <div class="cam"><button data-z>特写</button></div></div>`);
+  const faces = $('.faces', el);
+  for (const d of DANCERS) {
+    const b = h(`<button role="tab" style="--c:${d.color}"><img alt="${d.name}" src="${portrait(d.id)}"><span>${d.name}</span></button>`);
+    b.dataset.id = d.id;
+    b.onclick = () => {
+      if (id === d.id) return;
+      sfx('key');
+      id = d.id;
+      swap();
+    };
+    faces.appendChild(b);
+  }
+  let trying = look(id);
+  async function swap() {
+    trying = look(id);
+    render();
+    await stage.setCast(castFor(id));
+    if (screen !== 'cast') return;
+    stage.applyForm(stage.form);
+    act();
+  }
+  function act() {
+    const M = stage.main;
+    M.state.blendT = 1;
+    M.state.loop = null;
+    M.state.setLoop(dancerById(id).loop, 0.5);
+    M.dancer.setMood('happy', 2);
+  }
+  async function wear(k) {
+    trying = k;
+    render();
+    await stage.main.dancer.setLook(k);
+    stage.effect('great');
+  }
+  function render() {
+    const D = dancerById(id);
+    $$('button', faces).forEach((b) => {
+      b.classList.toggle('on', b.dataset.id === id);
+      b.classList.toggle('main', b.dataset.id === S.dancer);
+    });
+    const L = stage_looks(id);
+    const box = $('.bio', el);
+    box.style.setProperty('--c', D.color);
+    const own = owns(id, trying);
+    const isOn = S.dancer === id && look(id) === trying;
+    box.innerHTML = `<div class="nm"><h2>${D.name}</h2><span>${D.en}</span><em>${D.tag}</em></div><p>${D.bio}</p><ul class="tags">${D.styles.map((s) => `<li>${s}</li>`).join('')}</ul>
+      <h3>造型</h3><div class="looks">${L.map((l, k) => `<button data-k="${k}" class="${k === trying ? 'on' : ''}"><img alt="" src="${portrait(id, k)}"><b>${l.name}</b><small>${owns(id, k) ? (look(id) === k ? '穿着中' : '已拥有') : `<em></em>${LOOK_PRICE[k]}`}</small></button>`).join('')}</div>
+      <button class="btn go big" ${isOn ? 'disabled' : ''} data-ok>${!own ? `购买 ${LOOK_PRICE[trying]} 星币` : isOn ? '已是主舞' : S.dancer === id ? '换上这套' : '设为主舞'}</button>`;
+    $$('.looks button', box).forEach((b) => (b.onclick = () => {
+      sfx('key');
+      wear(+b.dataset.k);
+    }));
+    $('[data-ok]', box).onclick = () => {
+      if (!own) {
+        const c = LOOK_PRICE[trying];
+        if (save.coins < c) {
+          sfx('wrong');
+          toast(`星币不够，还差 <b>${c - save.coins}</b>。去演出赚一点吧`);
+          return;
+        }
+        save.coins -= c;
+        save.owned[id + trying] = 1;
+        sfx('coin');
+        stage.effect('confetti');
+        toast(`获得造型 <b>${L[trying].name}</b>`);
+      } else {
+        sfx('ui');
+        S.dancer = id;
+        stage.effect('perfect');
+      }
+      save.looks[id] = trying;
+      commit();
+      $('.wallet', el).replaceWith(h(wallet()));
+      notifyAch();
+      const im = $(`[data-id=${id}] img`, faces);
+      im.src = portrait(id);
+      render();
+    };
+    hoverSfx(box);
+  }
+  $('[data-z]', el).onclick = (e) => {
+    sfx('key');
+    stage.zoom = !stage.zoom;
+    e.target.textContent = stage.zoom ? '全身' : '特写';
+  };
+  $('.back', el).onclick = async () => {
+    sfx('back');
+    stage.zoom = false;
+    // 未购买的试穿还原
+    await stage.setCast(castFor());
+    lobby();
+  };
+  show(el, 'cast');
+  render();
+  swap();
+}
+let lookIndex = null;
+const stage_looks = (id) => lookIndex[id].looks;
+
+// ------------------------------------------------------------ 演出
+async function play() {
+  if (screen === 'load') return;
+  const song = songById(S.song);
+  if (!save.seenHelp[S.mode]) {
+    save.seenHelp[S.mode] = 1;
+    commit();
+    return help(S.mode, play);
+  }
+  token++;
+  sfx('start');
+  if (player) player.fadeOut(0.5);
+  bgm = null;
+  stage.fadeTo = 1;
+  const el = h(`<div class="scr load" style="--a:${song.colors[0]};--b:${song.colors[1]}"><img src="${cover(song.id)}" alt=""><div><small>${VENUE_NAME[song.venue]}</small><h1>${song.title}</h1><p>${song.en}</p><div class="bar"><i></i></div><span>${MODES[S.mode].name} · ${DIFFS[S.diff]}</span></div></div>`);
+  show(el, 'load');
+  const bar = $('.bar i', el);
+  try {
+    await ensurePlayer();
+    const [res] = await Promise.all([player.load(song.id, (p) => (bar.style.width = p * 100 + '%')), stage.setCast(castFor()), new Promise((r) => setTimeout(r, 1100))]);
+    bar.style.width = '100%';
+    applySong(song);
+    hud.rk.clear();
+    game = new Game({ player, stage, song, map: res.map, buffer: res.buffer, mode: S.mode, diff: S.diff, settings: S, rivals: castFor().slice(1).map((c) => ({ id: c.id })), onEnd: (r) => results(song, r), auto: DEV && q.has('auto') });
+    stage.uiShift = S.mode === 'lanes' ? 0.13 : S.mode === 'bubble' ? 0.02 : 0.085;
+    stage.setMode('game');
+    stage.fadeTo = 0;
+    show(gameUi(), 'game');
+    game.start();
+  } catch (e) {
+    console.error(e);
+    game = null;
+    stage.fadeTo = 0;
+    toast('歌曲加载失败，请检查网络后重试');
+    songs();
+  }
 }
 
-function pauseMenu() {
+function gameUi() {
+  const el = h(`<div class="scr game ${S.mode}"><button class="pause" aria-label="暂停"></button></div>`);
+  $('.pause', el).onclick = () => pause();
+  hud.pad = S.mode === 'classic' && (touch || (DEV && q.has('touch')));
+  if (hud.pad) {
+    const pad = h('<div class="pad"><div class="dp"><button data-d="0"></button><button data-d="1"></button><button data-d="2"></button><button data-d="3"></button></div><button class="sp">SPACE</button></div>');
+    const press = (b, fn) => b.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      if (!game || game.paused) return;
+      fn(game.now(e.timeStamp));
+    });
+    $$('[data-d]', pad).forEach((b) => press(b, (t) => game.arrow(+b.dataset.d, t)));
+    press($('.sp', pad), (t) => game.space(t));
+    el.appendChild(pad);
+  }
+  return el;
+}
+
+// 倒数三下再继续，给手指归位的时间
+async function resumeCount(m) {
+  m.close();
+  m.id = '';
+  const g = game;
+  const el = h('<div class="count"></div>');
+  ui.appendChild(el);
+  for (const n of [3, 2, 1]) {
+    el.innerHTML = `<b>${n}</b>`;
+    await new Promise((r) => setTimeout(r, 480));
+  }
+  el.remove();
+  if (game === g && g.paused && !$('.modal')) await g.resume();
+}
+
+function pause() {
   if (!game || game.paused || game.ended) return;
   game.pause();
-  const el = h(`<div class="modal"><div class="modal-box small">
-    <h2>暂停</h2>
-    <button class="menu-btn primary" data-a="resume"><b>继续</b></button>
-    <button class="menu-btn" data-a="retry"><b>重新开始</b></button>
-    <button class="menu-btn" data-a="quit"><b>退出到选歌</b></button>
-  </div></div>`);
-  el.querySelectorAll('[data-a]').forEach((b) => {
-    b.onclick = async () => {
-      sfx('ui');
-      el.remove();
-      const a = b.dataset.a;
-      if (a === 'resume') game.resume();
-      else {
-        game.quit();
-        await player.resume();
-        game = null;
-        if (a === 'retry') startGame();
-        else songSelect();
-      }
-    };
-  });
-  ui.appendChild(el);
+  const m = modal(`<h2>暂停</h2><div class="col"><button class="btn go big" data-a="go">继续演出</button><button class="btn" data-a="re">重新开始</button><button class="btn" data-a="set">设置</button><button class="btn" data-a="out">退出到选歌</button></div>`, 'narrow');
+  m.dataset.lock = 1;
+  m.id = 'pause';
+  const A = {
+    go: () => resumeCount(m),
+    async re() {
+      m.close();
+      game.quit();
+      game = null;
+      await player.resume();
+      play();
+    },
+    set: () => settings(true),
+    async out() {
+      m.close();
+      game.quit();
+      game = null;
+      hud.clear();
+      await player.resume();
+      songs();
+    },
+  };
+  $$('[data-a]', m).forEach((b) => (b.onclick = () => {
+    sfx('ui');
+    A[b.dataset.a]();
+  }));
 }
 
-// ---------------------------------------------------------------- 结算
+// ------------------------------------------------------------ 结算
 function results(song, r) {
   const g = game;
   game = null;
-  screen = 'results';
-  stage.setMode('result');
-  const good = ['SS', 'S', 'A', 'B'].includes(r.grade);
-  for (const d of stage.dancers) d.ctrl.play(good ? 'cheer' : r.grade === 'C' ? 'groove' : 'sad', stage.beat, 0.6);
-  stage.main.dancer.setExpression(good ? 'happy' : r.grade === 'D' ? 'sad' : 'open', 99);
-  if (good) stage.effect('confetti');
-  const key = bestKey(song.id, g.mode, g.diff);
-  const prev = store.get(key, null);
-  const isBest = !prev || r.score > prev.score;
-  if (isBest) store.set(key, { score: r.score, grade: r.grade, combo: r.maxCombo });
-  const s = r.stats;
-  const el = h(`
-  <div class="screen results">
-    <div class="panel side res">
-      <div class="res-song">${esc(song.title)} <span>${g.mode === 'classic' ? '经典模式' : '节奏模式'} · ${{ easy: '简单', normal: '普通', hard: '困难' }[g.diff]}</span></div>
-      <div class="grade g-${r.grade}">${r.grade}</div>
-      ${r.full ? '<div class="fc">FULL COMBO</div>' : ''}
-      ${r.finish && r.finish !== 'fail' ? '<div class="fc fin">FINISH 成功</div>' : ''}
-      <div class="res-score">${r.score.toLocaleString()} ${isBest ? '<span class="nb">NEW BEST</span>' : ''}</div>
-      <div class="res-grid">
-        <div class="j perfect">PERFECT<b>${s.perfect}</b></div>
-        <div class="j great">GREAT<b>${s.great}</b></div>
-        <div class="j cool">COOL<b>${s.cool}</b></div>
-        <div class="j bad">BAD<b>${s.bad}</b></div>
-        <div class="j miss">MISS<b>${s.miss}</b></div>
-        <div class="j combo">MAX COMBO<b>${r.maxCombo}</b></div>
-      </div>
-      <div class="acc">准确率 ${(r.acc * 100).toFixed(2)}%</div>
-      <button class="menu-btn primary" data-a="retry"><b>再来一次</b></button>
-      <button class="menu-btn" data-a="songs"><b>选择歌曲</b></button>
-    </div>
-  </div>`);
-  el.querySelectorAll('[data-a]').forEach((b) => {
-    b.onclick = () => {
-      sfx('ui');
-      stage.main.dancer.setExpression('open', 0);
-      if (b.dataset.a === 'retry') startGame();
-      else songSelect();
-    };
-  });
-  show(el);
   hud.clear();
-  playPreview(song);
+  player.fadeOut(1);
+  const st = save.stats;
+  const key = bestKey(song.id, g.mode, g.diff);
+  const old = save.best[key];
+  const nb = r.score > (old ? old.score : 0);
+  if (nb) save.best[key] = { score: r.score, grade: r.grade, combo: r.maxCombo, full: r.full || !!old?.full };
+  st.plays++;
+  st.perfect += r.stats.perfect;
+  st.fever += r.fevers;
+  st.maxCombo = Math.max(st.maxCombo, r.maxCombo);
+  if (r.rank === 1) st.wins++;
+  if (r.full) st.fc++;
+  st.venues[song.venue] = st.songs[song.id] = st.modes[g.mode] = 1;
+  const k = { easy: 0.8, normal: 1, hard: 1.3 }[g.diff];
+  const coins = Math.round((60 + r.acc * 160 + (r.full ? 60 : 0) + [90, 55, 30, 12, 0][r.rank - 1]) * k);
+  const xp = Math.round((50 + r.acc * 130) * k);
+  const l0 = levelOf(save.xp).lv;
+  save.xp += xp;
+  const l1 = levelOf(save.xp).lv;
+  save.coins += coins + (l1 - l0) * 100;
+  commit();
+
+  const good = 'SAB'.includes(r.grade[0]);
+  stage.setMode('result');
+  stage.dancers.forEach((d) => {
+    const D = dancerById(d.dancer.id);
+    d.state.sadTo = good || !d.main ? 0 : 0.7;
+    if (good && d.main) d.state.setPose(D.pose[0], D.pose[1], 0.5);
+    else d.state.setLoop(D.loop, 0.6);
+    d.dancer.baseMood = d.main ? (good ? 'happy' : 'sad') : 'smile';
+    d.dancer.setMood(d.main && !good ? 'sad' : 'happy', 3);
+  });
+  if (good) stage.effect('finish');
+  const J = [['perfect', 'PERFECT'], ['great', 'GREAT'], ['cool', 'COOL'], ['bad', 'BAD'], ['miss', 'MISS']];
+  const el = h(`<div class="scr res" style="--a:${song.colors[0]};--b:${song.colors[1]}">
+    <section>
+      <div class="hd"><h2>${song.title}</h2><span>${MODES[g.mode].name} · ${DIFFS[g.diff]}</span></div>
+      <div class="gr g-${r.grade[0]}"><b>${r.grade}</b>${r.full ? '<i>全连</i>' : ''}${nb ? '<i class="nb">新纪录</i>' : ''}</div>
+      <div class="sc">0</div>
+      <div class="js">${J.map(([a, b]) => `<div class="j-${a}"><span>${b}</span><u><s style="--w:${(r.stats[a] / Math.max(1, r.total)) * 100}%"></s></u><b>${r.stats[a]}</b></div>`).join('')}</div>
+      <div class="kv"><div><span>准确率</span><b>${(r.acc * 100).toFixed(2)}%</b></div><div><span>最高连击</span><b>${r.maxCombo}</b></div><div><span>偏早 / 偏晚</span><b>${r.early} / ${r.late}</b></div></div>
+      <div class="rw"><span><em></em>+${coins}</span><span>经验 +${xp}</span>${l1 > l0 ? `<span class="up">升到 ${l1} 级，奖励 ${(l1 - l0) * 100}</span>` : ''}</div>
+      <div class="act"><button class="btn go big" data-a="next" data-focus>选歌</button><button class="btn" data-a="re">再来一次</button></div>
+    </section>
+    <aside><h3>团内排名</h3>${r.ranking.map((x, i) => `<div class="${x.me ? 'me' : ''}" style="--i:${i};--c:${dancerById(x.id).color}"><em>${i + 1}</em><img alt="" src="${portrait(x.id)}"><b>${dancerById(x.id).name}</b><span>${fmt(x.score)}</span></div>`).join('')}</aside>
+  </div>`);
+  $$('[data-a]', el).forEach((b) => (b.onclick = () => {
+    sfx('ui');
+    stage.dancers.forEach((d) => (d.dancer.moodT = 0));
+    b.dataset.a === 're' ? play() : songs();
+  }));
+  show(el, 'res');
+  sfx('grade', good ? 1 : 0.6);
+  const sc = $('.sc', el);
+  const t0 = performance.now();
+  const tick = () => {
+    const p = Math.min(1, (performance.now() - t0) / 1100);
+    sc.textContent = fmt(r.score * (1 - Math.pow(1 - p, 3)));
+    if (p < 1 && screen === 'res') requestAnimationFrame(tick);
+  };
+  tick();
+  setTimeout(() => {
+    sfx('coin');
+    notifyAch();
+  }, 1100);
+  setTimeout(() => screen === 'res' && preview(song), 1700);
+}
+function notifyAch() {
+  for (const a of checkAch()) {
+    toast(`成就达成 <b>${a.name}</b> <span class="c"><em></em>+${a.coin}</span>`);
+    sfx('coin');
+  }
 }
 
-// ---------------------------------------------------------------- 设置
-function settingsModal() {
-  const el = h(`<div class="modal"><div class="modal-box">
-    <h2>设置</h2>
-    <label class="row">主音量<input type="range" min="0" max="1" step="0.01" data-k="master"><output></output></label>
-    <label class="row">音乐<input type="range" min="0" max="1" step="0.01" data-k="music"><output></output></label>
-    <label class="row">打击音效<input type="range" min="0" max="1" step="0.01" data-k="sfx"><output></output></label>
-    <label class="row">判定偏移(ms)<input type="range" min="-200" max="200" step="1" data-k="offset"><output></output></label>
-    <label class="row">节奏模式流速<input type="range" min="0.6" max="2" step="0.05" data-k="speed"><output></output></label>
-    <div class="row">画质<div class="seg three" data-k="quality"><button data-v="high">高</button><button data-v="medium">中</button><button data-v="low">低</button></div></div>
-    <p class="hint">偏移为正：判定更靠后（适合蓝牙耳机等高延迟设备）。不确定的话可以点「自动校准」。画质修改后刷新页面生效。</p>
-    <div class="btns"><button class="menu-btn" data-a="calib"><b>自动校准</b></button><button class="menu-btn primary" data-a="close"><b>完成</b></button></div>
-  </div></div>`);
-  el.querySelectorAll('input[type=range]').forEach((inp) => {
-    const k = inp.dataset.k;
-    const out = inp.nextElementSibling;
-    inp.value = settings[k];
-    const fmt = () => (out.textContent = k === 'offset' ? `${settings[k]}` : k === 'speed' ? `x${(+settings[k]).toFixed(2)}` : `${Math.round(settings[k] * 100)}%`);
-    fmt();
-    inp.oninput = () => {
-      settings[k] = parseFloat(inp.value);
-      fmt();
-      if (player) player.setVolumes(settings.master, settings.music, settings.sfx);
-      saveSettings();
-    };
-  });
-  const seg = el.querySelector('.seg');
-  const upd = () => seg.querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.v === settings.quality));
-  seg.querySelectorAll('button').forEach((b) => {
-    b.onclick = () => {
-      settings.quality = b.dataset.v;
-      saveSettings();
-      upd();
-    };
-  });
-  upd();
-  el.querySelector('[data-a=close]').onclick = () => {
-    sfx('ui');
-    el.remove();
+// ------------------------------------------------------------ 弹窗
+function achievements() {
+  const m = modal(`<h2>成就</h2><div class="ach">${ACHS.map((a) => `<div class="${save.ach[a.id] ? 'on' : ''}"><b>${a.name}</b><p>${a.desc}</p><span><em></em>${a.coin}</span></div>`).join('')}</div>
+    <div class="kv"><div><span>演出场次</span><b>${save.stats.plays}</b></div><div><span>累计 PERFECT</span><b>${fmt(save.stats.perfect)}</b></div><div><span>团内第一</span><b>${save.stats.wins}</b></div></div><button class="btn big" data-x>关闭</button>`, 'wide');
+  $('[data-x]', m).onclick = () => {
+    sfx('back');
+    m.close();
   };
-  el.querySelector('[data-a=calib]').onclick = () => {
-    el.remove();
+}
+
+const HELP = {
+  classic: `<h3>经典</h3><ol><li>每回合出现一串箭头，用<kbd>↑</kbd><kbd>↓</kbd><kbd>←</kbd><kbd>→</kbd>或<kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd>依次输入。</li><li>输完后，在标记碰到黄圈的瞬间按<kbd>空格</kbd>。</li><li><b class="red">红色箭头</b>要按相反方向，按错会从头再来。</li></ol>`,
+  lanes: `<h3>四键</h3><ol><li>音符沿四条轨道落下，到白线时按<kbd>D</kbd><kbd>F</kbd><kbd>J</kbd><kbd>K</kbd>，方向键也可以。</li><li>带尾巴的要按住，直到尾巴走完再松手。</li><li>黄色连线的两个音要同时按。</li></ol>`,
+  bubble: `<h3>泡泡</h3><ol><li>外圈缩到和泡泡重合时，用鼠标或手指点它。</li><li>也可以鼠标移过去，用<kbd>Z</kbd><kbd>X</kbd>敲。</li><li>写着「长」的泡泡要按住，直到黄圈转满。</li></ol>`,
+};
+function help(one, next) {
+  const m = modal(`<h2>${one ? '这一模式怎么玩' : '玩法'}</h2><div class="help ${one ? 'one' : ''}">${one ? HELP[one] : Object.values(HELP).map((x) => `<div>${x}</div>`).join('')}</div>
+    <p class="note">连续命中会积攒能量，能量满后自动进入 <b>FEVER</b>，8 小节内得分 1.3 倍。听着对不上节拍时，去设置里做一次延迟校准。</p>
+    <button class="btn go big" data-x>${next ? '开始' : '明白了'}</button>`, one ? '' : 'wide');
+  if (next) m.dataset.lock = 1;
+  $('[data-x]', m).onclick = () => {
+    sfx('ui');
+    m.close();
+    if (next) next();
+  };
+}
+
+function settings(inGame) {
+  const R = [['master', '总音量', 0, 1, 0.01], ['music', '音乐', 0, 1, 0.01], ['sfx', '打击音效', 0, 1, 0.01], ['speed', '音符速度', 0.6, 1.8, 0.05], ['offset', '判定偏移', -250, 250, 1]];
+  const m = modal(`<h2>设置</h2><div class="set">${R.map(([k, n, a, b, s]) => `<label><span>${n}</span><input type="range" min="${a}" max="${b}" step="${s}" data-k="${k}"><output></output></label>`).join('')}
+    <label class="row"><span>滚动歌词</span><button class="sw" role="switch" data-ly aria-checked="${S.lyrics}"></button></label>
+    ${inGame ? '' : `<div class="row"><span>画质</span><div class="seg">${[['high', '高'], ['medium', '中'], ['low', '低']].map(([k, n]) => `<button data-q="${k}" class="${S.quality === k ? 'on' : ''}">${n}</button>`).join('')}</div></div>`}</div>
+    <p class="note">觉得判定总是偏早或偏晚，用「延迟校准」自动测一次。蓝牙耳机一般需要 100 到 200 毫秒。</p>
+    <div class="act">${inGame ? '' : '<button class="btn" data-cal>延迟校准</button>'}<button class="btn go" data-x>完成</button></div>`);
+  $$('input', m).forEach((i) => {
+    const k = i.dataset.k;
+    const o = i.nextElementSibling;
+    i.value = S[k];
+    const f = () => {
+      o.textContent = k === 'offset' ? `${S[k] > 0 ? '+' : ''}${S[k]} ms` : k === 'speed' ? `${(+S[k]).toFixed(2)}x` : `${Math.round(S[k] * 100)}%`;
+      i.style.setProperty('--p', `${((S[k] - i.min) / (i.max - i.min)) * 100}%`);
+    };
+    f();
+    i.oninput = () => {
+      S[k] = +i.value;
+      f();
+      player && player.setVolumes(S.master, S.music, S.sfx);
+      if (game) game.offset = S.offset / 1000;
+      commit();
+    };
+    i.onchange = () => k === 'sfx' && sfx('perfect');
+  });
+  const ly = $('[data-ly]', m);
+  ly.onclick = () => {
+    S.lyrics = !S.lyrics;
+    ly.setAttribute('aria-checked', S.lyrics);
+    sfx('key');
+    commit();
+  };
+  $$('[data-q]', m).forEach((b) => (b.onclick = () => {
+    if (S.quality === b.dataset.q) return;
+    S.quality = b.dataset.q;
+    commit();
+    location.reload();
+  }));
+  $('[data-x]', m).onclick = () => {
+    sfx('ui');
+    m.close();
+  };
+  const c = $('[data-cal]', m);
+  if (c) c.onclick = () => {
+    m.close();
     calibrate();
   };
-  ui.appendChild(el);
 }
 
 async function calibrate() {
   await ensurePlayer();
-  stopPreview();
-  const el = h(`<div class="modal"><div class="modal-box small calib">
-    <h2>延迟校准</h2>
-    <p>听到“嘀”声时按下 <b>空格</b>，共 12 下。</p>
-    <div class="dots"></div>
-    <div class="calib-res">准备…</div>
-  </div></div>`);
-  ui.appendChild(el);
-  const dots = el.querySelector('.dots');
-  for (let i = 0; i < 12; i++) dots.appendChild(h('<i></i>'));
-  const ctx = player.ctx;
-  const interval = 0.6;
-  const t0 = ctx.currentTime + 1.2;
+  token++;
+  player.fadeOut(0.3);
+  bgm = null;
+  const N = 16;
+  const m = modal(`<h2>延迟校准</h2><p>听到每一声「嘀」时${touch ? '轻触圆点区域' : '按空格'}，共 ${N} 下。跟着耳朵走，不用看画面。</p><div class="dots">${'<i></i>'.repeat(N)}</div><p class="calr">准备好了吗</p><button class="btn go big" data-x>停止</button>`);
+  m.dataset.lock = 1;
+  const gap = 0.55;
+  const t0 = player.ctx.currentTime + 1.3;
   player.startAt = t0;
-  for (let i = 0; i < 12; i++) {
-    const o = ctx.createOscillator();
-    const gn = ctx.createGain();
-    o.frequency.value = i % 4 === 0 ? 1760 : 1320;
-    gn.gain.setValueAtTime(0, t0 + i * interval);
-    gn.gain.linearRampToValueAtTime(0.3, t0 + i * interval + 0.002);
-    gn.gain.exponentialRampToValueAtTime(0.001, t0 + i * interval + 0.08);
-    o.connect(gn);
-    gn.connect(player.sfxGain);
-    o.start(t0 + i * interval);
-    o.stop(t0 + i * interval + 0.1);
+  player.loop = null;
+  const nodes = [];
+  for (let i = 0; i < N; i++) {
+    const s = player.ctx.createBufferSource();
+    s.buffer = player.bufs.count;
+    const g = player.ctx.createGain();
+    g.gain.value = 2.2;
+    s.playbackRate.value = i % 4 ? 1 : 1.5;
+    s.connect(g);
+    g.connect(player.master);
+    s.start(t0 + i * gap);
+    nodes.push(s);
   }
-  const diffs = [];
-  const onKey = (e) => {
-    if (e.code !== 'Space') return;
-    e.preventDefault();
-    const st = player.songTime(e.timeStamp);
-    const k = Math.round(st / interval);
-    if (k < 0 || k > 11) return;
-    diffs.push(st - k * interval);
-    const dot = dots.children[k];
-    if (dot) dot.classList.add('on');
+  const d = [];
+  const dots = $$('.dots i', m);
+  const tap = (ts) => {
+    const t = player.songTime(ts);
+    const k = Math.round((t - 0.05) / gap);
+    if (k < 0 || k >= N) return;
+    d.push(t - k * gap);
+    dots[k].classList.add('on');
   };
-  window.addEventListener('keydown', onKey);
-  const finish = () => {
-    window.removeEventListener('keydown', onKey);
-    const res = el.querySelector('.calib-res');
-    if (diffs.length < 5) {
-      res.textContent = '有效按键太少，请重试。';
-    } else {
-      const sorted = diffs.slice(2).sort((a, b) => a - b);
-      const med = sorted[Math.floor(sorted.length / 2)];
-      settings.offset = Math.round(med * 1000);
-      saveSettings();
-      res.innerHTML = `检测到偏移 <b>${settings.offset} ms</b>，已应用。`;
+  const key = (e) => {
+    if (e.code === 'Space') {
+      e.preventDefault();
+      if (!e.repeat) tap(e.timeStamp);
     }
-    const b = h('<button class="menu-btn primary"><b>好的</b></button>');
-    b.onclick = () => {
-      el.remove();
-      settingsModal();
-      if (screen !== 'game') playPreview(SONGS.find((x) => x.id === settings.song) || SONGS[0]);
-    };
-    el.querySelector('.modal-box').appendChild(b);
   };
-  el.querySelector('.calib-res').textContent = '开始！';
-  setTimeout(finish, (1.2 + 12 * interval + 0.5) * 1000);
-}
-
-function helpModal() {
-  const el = h(`<div class="modal"><div class="modal-box help">
-    <h2>玩法说明</h2>
-    <div class="help-cols">
-      <div>
-        <h3>经典模式</h3>
-        <p>屏幕下方会出现一串箭头。在光标到达<b>右侧圆圈</b>之前，用方向键依次输入。</p>
-        <p>输完后，在光标正好碰到圆圈的瞬间按下 <kbd>空格</kbd>，根据时机判定 PERFECT / GREAT / COOL / BAD。</p>
-        <p><span class="red">红色箭头</span>需要按<b>相反方向</b>。按错会清空当前输入。</p>
-        <p>歌曲最后一回合是 <b>FINISH</b>，成功会触发终结舞步和大量加分。</p>
-      </div>
-      <div>
-        <h3>节奏模式</h3>
-        <p>音符从右向左滚动，到达左侧圆圈时按下对应按键。</p>
-        <p>彩色圆形音符对应方向键，金色胶囊是 <kbd>空格</kbd>，带尾巴的是长按音符，按住直到尾巴结束。</p>
-        <h3>按键</h3>
-        <p>方向：<kbd>↑↓←→</kbd> / <kbd>WASD</kbd> / 小键盘 <kbd>8246</kbd><br>暂停：<kbd>Esc</kbd></p>
-      </div>
-    </div>
-    <p class="hint">连续 PERFECT 会叠加分数倍率，舞者也会跳出更高级的舞步。觉得判定不准？到设置里做一次「自动校准」。</p>
-    <button class="menu-btn primary" data-a="close"><b>明白了</b></button>
-  </div></div>`);
-  el.querySelector('[data-a=close]').onclick = () => {
+  addEventListener('keydown', key, true);
+  $('.dots', m).addEventListener('pointerdown', (e) => tap(e.timeStamp));
+  const out = $('.calr', m);
+  let done = false;
+  const fin = () => {
+    if (done) return;
+    done = true;
+    removeEventListener('keydown', key, true);
+    nodes.forEach((n) => { try { n.stop(); } catch (e) { /* 已结束 */ } });
+    const a = d.slice(2).sort((x, y) => x - y);
+    if (a.length < 6) out.textContent = '有效敲击太少，偏移没有改动';
+    else {
+      S.offset = Math.max(-250, Math.min(250, Math.round(a[a.length >> 1] * 1000)));
+      commit();
+      out.innerHTML = `已把判定偏移设为 <b>${S.offset} ms</b>`;
+    }
+    $('[data-x]', m).textContent = '完成';
+    preview(songById(S.song));
+  };
+  $('[data-x]', m).onclick = () => {
     sfx('ui');
-    el.remove();
+    if (!done) fin();
+    else m.close();
   };
-  ui.appendChild(el);
+  setTimeout(() => (out.textContent = '开始'), 1100);
+  setTimeout(fin, (1.3 + N * gap + 0.4) * 1000);
 }
 
-// ---------------------------------------------------------------- 输入
-const GAME_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Space']);
-window.addEventListener('keydown', (e) => {
-  if (game && !game.ended) {
-    if (e.code === 'Escape') {
-      if (game.paused) {
-        const m = ui.querySelector('.modal');
-        if (m) m.remove();
-        game.resume();
-      } else pauseMenu();
-      return;
+// ------------------------------------------------------------ 输入
+addEventListener('keydown', (e) => {
+  const m = $$('.modal').pop();
+  if (e.code === 'Escape') {
+    if (m && m.id === 'pause') {
+      resumeCount(m);
+    } else if (m && !m.dataset.lock) m.close();
+    else if (game && !m && !game.paused) pause();
+    else if (!m && !game) $('.back', ui)?.click();
+    return;
+  }
+  if (game && !game.paused) {
+    if (game.keydown(e) || ['Space', 'ArrowUp', 'ArrowDown'].includes(e.code)) e.preventDefault();
+  } else if (!m && screen === 'songs') $('.songs')?.onkey(e);
+});
+addEventListener('keyup', (e) => game && game.keyup(e));
+const laneAt = (x, y) => {
+  const L = hud.lane;
+  if (!L || y < innerHeight * 0.5) return -1;
+  const k = Math.floor(((x - L.cx) / L.wB + 1) * 2);
+  return k >= 0 && k < 4 ? k : -1;
+};
+const ptr = new Map();
+addEventListener('pointerdown', (e) => {
+  if (!game || game.paused || e.target.closest('button,.modal')) return;
+  const t = game.now(e.timeStamp);
+  if (game.mode === 'lanes') {
+    const l = laneAt(e.clientX, e.clientY);
+    if (l >= 0) {
+      ptr.set(e.pointerId, l);
+      game.press(l, t);
     }
-    if (GAME_KEYS.has(e.code)) e.preventDefault();
-    game.keydown(e);
-  } else if (e.code === 'Escape') {
-    const m = ui.querySelector('.modal');
-    if (m) m.remove();
+  } else if (game.mode === 'bubble') game.pointer(e.clientX / innerWidth, e.clientY / innerHeight, t, e.pointerId);
+});
+const up = (e) => {
+  if (!game) return;
+  const t = game.now(e.timeStamp);
+  if (game.mode === 'lanes' && ptr.has(e.pointerId)) {
+    game.release(ptr.get(e.pointerId), t);
+    ptr.delete(e.pointerId);
   }
+  if (game.mode === 'bubble') game.releaseBubble(e.pointerId, t);
+};
+addEventListener('pointerup', up);
+addEventListener('pointercancel', up);
+addEventListener('pointermove', (e) => game && (game.mouse = { x: e.clientX / innerWidth, y: e.clientY / innerHeight }));
+addEventListener('blur', () => !q.has('auto') && pause());
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    if (game) pause();
+    else player && player.ctx.suspend();
+  } else if (!game && player) player.ctx.resume();
 });
-window.addEventListener('keyup', (e) => {
-  if (game) game.keyup(e);
-});
-window.addEventListener('blur', () => {
-  if (game && !game.paused && !game.ended) pauseMenu();
-});
+addEventListener('contextmenu', (e) => game && e.preventDefault());
 
-// ---------------------------------------------------------------- 主循环
+// ------------------------------------------------------------ 主循环
 let last = performance.now();
-function frame(now) {
-  const dt = Math.min(0.05, (now - last) / 1000);
-  last = now;
-  let beat;
-  let energy = 0.45;
-  let pattern;
+let fc = 0;
+let fa = 0;
+let pat = 0;
+let patBeat = -99;
+function state(now) {
   if (game) {
-    game.update();
-    beat = game.beat;
-    const bar = Math.max(0, Math.floor(beat / 4));
-    energy = game.meta.barEnergy[Math.min(bar, game.meta.barEnergy.length - 1)] ?? 0.4;
-    const sec = game.meta.sections.findIndex((s, i, a) => beat >= s.startBeat && (i === a.length - 1 || beat < a[i + 1].startBeat));
-    pattern = Math.max(0, sec) % 4;
-    hud.draw(game, { speed: settings.speed });
-  } else if (bgm && player && player.src) {
-    beat = (player.songTime() - bgm.meta.lead) / bgm.meta.spb;
-    energy = 0.8;
-    pattern = Math.floor(beat / 32) % 4;
-  } else {
-    beat = (now / 1000) * 2;
+    const sec = game.bm.section(game.beat);
+    const hot = sec.type === 'chorus' || sec.type === 'drop';
+    const e = Math.max(game.bm.energy(game.beat), hot ? 0.9 : 0.2);
+    if (game.beat > patBeat + 16 || game.beat < patBeat) {
+      patBeat = Math.floor(game.beat / 16) * 16;
+      pat = (hot ? [1, 3, 6, 2, 4] : [0, 5, 7, 4])[Math.floor(Math.random() * (hot ? 5 : 4))];
+    }
+    const l = game.map.lyrics.find((x) => game.t >= x.t[0] - 0.15 && game.t < x.e + 0.3);
+    stage.setText(l ? l.s : '', !!l && hot);
+    return { beat: game.beat, energy: e, section: sec, spectrum: player.spectrum(), pattern: pat, mouth: game.mouth() };
   }
-  stage.update(dt, beat, energy, pattern);
-  stage.render();
-  requestAnimationFrame(frame);
+  if (bgm && player.src) {
+    const b = bgm.bm.beat(player.songTime());
+    return { beat: b, energy: 0.62, spectrum: player.spectrum(), pattern: [0, 2, 7, 1][Math.floor(b / 16) % 4] ?? 0 };
+  }
+  return { beat: now / 520, energy: 0.45, pattern: 2 };
 }
-requestAnimationFrame(frame);
-window.__app = { stage, get game() { return game; }, get player() { return player; } };
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.1, (now - last) / 1000);
+  last = now;
+  if (game) game.update(dt);
+  stage.update(game?.paused ? 0 : dt, state(now));
+  stage.render(dt);
+  if (game && !game.ended) hud.draw(game, S);
+  fc++;
+  fa += dt;
+  if (fa > 1.5) {
+    window.__fps = fc / fa;
+    if (!document.hidden && !game?.paused) stage.adapt(fc / fa);
+    fc = fa = 0;
+  }
+  const nw = screen === 'lobby' && bgm && $('.now i');
+  if (nw) nw.style.setProperty('--v', (player.spec[2] / 255).toFixed(2));
+}
 
-titleScreen();
+(async () => {
+  const bar = $('#boot i');
+  const step = (p) => (bar.style.width = p * 100 + '%');
+  try {
+    step(0.08);
+    document.fonts.load('900 20px BeatSC', '星');
+    await stage.init();
+    step(0.35);
+    lookIndex = await fetch(B + 'dancers/dancers.json').then((r) => r.json());
+    let n = 0;
+    const cast = castFor().slice(0, QUALITY[stage.qname].dancers);
+    await Promise.all(cast.map((c) => stage.getDancer(c.id).then((d) => d.setLook(c.look)).then(() => step(0.35 + (++n / cast.length) * 0.5))));
+    applySong(songById(S.song));
+    await stage.setCast(castFor());
+    menuDance();
+    step(1);
+    stage.setMode('title');
+    stage.update(0.016, state(0));
+    // 预编译着色器，避免首次切换卡顿
+    if (stage.renderer.compileAsync) await stage.renderer.compileAsync(stage.scene, stage.camera);
+    title();
+    requestAnimationFrame(frame);
+    stage.fade = 1;
+    stage.fadeTo = 0;
+    $('#boot').classList.add('out');
+    setTimeout(() => $('#boot').remove(), 600);
+  } catch (e) {
+    console.error(e);
+    $('#boot p').textContent = '加载失败：' + (e.message || e) + '。请刷新重试，或换用支持 WebGL2 的浏览器。';
+  }
+})();
+if (DEV) window.__app = { stage, hud, S, save, play, songs, lobby, dancers, results, get game() { return game; }, get player() { return player; }, get screen() { return screen; } };

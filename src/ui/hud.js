@@ -1,56 +1,82 @@
-// 游戏 HUD：Canvas 2D 绘制箭头序列、节拍条、音符轨道、判定文字
-import { OPP } from '../game/chart.js';
+// 演出 HUD（Canvas 2D）：海报式判定字、箭头序列、透视四轨、泡泡、排名、歌词
 import { WIN } from '../game/game.js';
+import { dancerById } from '../data/dancers.js';
+import { MODES, DIFFS } from '../data/songs.js';
 
-const DIR_COLORS = ['#ff6fb5', '#5fd3ff', '#7dff9a', '#ffd35f'];
-const ROT = [-Math.PI / 2, Math.PI, 0, Math.PI / 2]; // left, down, up, right
-const JUDGE_STYLE = {
-  perfect: { text: 'PERFECT', c1: '#fff3a8', c2: '#ff7ad9', glow: '#ff9be6' },
-  great: { text: 'GREAT', c1: '#c8ffff', c2: '#3fb8ff', glow: '#5fd3ff' },
-  cool: { text: 'COOL', c1: '#d9ffd0', c2: '#3fdc8a', glow: '#6dffb0' },
-  bad: { text: 'BAD', c1: '#e6d4ff', c2: '#8c6bff', glow: '#a88bff' },
-  miss: { text: 'MISS', c1: '#d0d0d8', c2: '#6c6c7a', glow: '#888' },
-  early: { text: 'TOO EARLY', c1: '#ffffff', c2: '#aaaaaa', glow: '#888' },
+const INK = '#10122e';
+const PAPER = '#fffdf3';
+const SUN = '#ffe14d';
+const LANES = ['#2fd6ff', '#ff5470', '#ffcf33', '#5df0a0'];
+const ROT = [-Math.PI / 2, Math.PI, 0, Math.PI / 2];
+const KEYS = ['D', 'F', 'J', 'K'];
+const J = {
+  perfect: ['PERFECT', '#ffe14d', '#ff4f7a'],
+  great: ['GREAT', '#4fe3ff', '#2b4bff'],
+  cool: ['COOL', '#7dffb2', '#0f8f7a'],
+  bad: ['BAD', '#c9b8ff', '#5b3fb8'],
+  miss: ['MISS', '#b9bccf', '#3b3e5c'],
+  early: ['WAIT', '#ffffff', '#5a5d7a'],
 };
+const F = (w, px, it = false) => `${it ? 'italic ' : ''}${w} ${px}px "BeatSC","Noto Sans SC","PingFang SC","Microsoft YaHei",sans-serif`;
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const lerp = (a, b, t) => a + (b - a) * t;
+const outBack = (t) => 1 + 2.4 * Math.pow(t - 1, 3) + 1.4 * Math.pow(t - 1, 2);
 
-function rr(g, x, y, w, h, r) {
+function para(g, x, y, w, h, k) {
   g.beginPath();
-  g.moveTo(x + r, y);
-  g.arcTo(x + w, y, x + w, y + h, r);
-  g.arcTo(x + w, y + h, x, y + h, r);
-  g.arcTo(x, y + h, x, y, r);
-  g.arcTo(x, y, x + w, y, r);
+  g.moveTo(x + k, y);
+  g.lineTo(x + w + k, y);
+  g.lineTo(x + w, y + h);
+  g.lineTo(x, y + h);
   g.closePath();
 }
-
-function arrowPath(g, s) {
-  // 指向上方的箭头，中心在原点，尺寸 s
+function rr(g, x, y, w, h, r) {
   g.beginPath();
-  g.moveTo(0, -s * 0.46);
-  g.lineTo(s * 0.42, s * 0.02);
-  g.lineTo(s * 0.17, s * 0.02);
-  g.lineTo(s * 0.17, s * 0.42);
-  g.lineTo(-s * 0.17, s * 0.42);
-  g.lineTo(-s * 0.17, s * 0.02);
-  g.lineTo(-s * 0.42, s * 0.02);
+  g.roundRect(x, y, w, h, r);
+}
+function arrow(g, s) {
+  g.beginPath();
+  g.moveTo(0, -s * 0.5);
+  g.lineTo(s * 0.47, 0);
+  g.lineTo(s * 0.19, 0);
+  g.lineTo(s * 0.19, s * 0.45);
+  g.lineTo(-s * 0.19, s * 0.45);
+  g.lineTo(-s * 0.19, 0);
+  g.lineTo(-s * 0.47, 0);
   g.closePath();
+}
+function glow(color) {
+  const c = document.createElement('canvas');
+  c.width = c.height = 128;
+  const g = c.getContext('2d');
+  const r = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+  r.addColorStop(0, '#fff');
+  r.addColorStop(0.2, color);
+  r.addColorStop(1, color + '00');
+  g.fillStyle = r;
+  g.fillRect(0, 0, 128, 128);
+  return c;
 }
 
 export class HUD {
   constructor(canvas) {
     this.c = canvas;
     this.g = canvas.getContext('2d');
+    this.glows = LANES.map(glow);
+    this.sun = glow('#ffd84a');
+    this.rk = new Map();
     this.resize();
-    window.addEventListener('resize', () => this.resize());
+    addEventListener('resize', () => this.resize());
   }
 
   resize() {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    this.dpr = dpr;
-    this.W = window.innerWidth;
-    this.H = window.innerHeight;
-    this.c.width = this.W * dpr;
-    this.c.height = this.H * dpr;
+    this.dpr = Math.min(devicePixelRatio || 1, 1.75);
+    this.W = innerWidth;
+    this.H = innerHeight;
+    this.c.width = this.W * this.dpr;
+    this.c.height = this.H * this.dpr;
+    this.u = clamp(Math.min(this.W / 1280, this.H / 720), 0.55, 1.6); // 界面缩放
+    this.port = this.W < this.H * 0.85;
   }
 
   clear() {
@@ -58,529 +84,738 @@ export class HUD {
     this.g.clearRect(0, 0, this.c.width, this.c.height);
   }
 
-  draw(game, opts = {}) {
+  // 描边 + 硬投影的海报字
+  poster(t, x, y, px, fill, edge, { align = 'center', skew = -0.14, a = 1, sc = 1, stroke = 0.16 } = {}) {
     const g = this.g;
+    g.save();
+    g.globalAlpha = a;
+    g.translate(x, y);
+    g.transform(sc, 0, skew * sc, sc, 0, 0);
+    g.font = F(900, px);
+    g.textAlign = align;
+    g.textBaseline = 'middle';
+    g.lineJoin = 'round';
+    g.strokeStyle = edge;
+    g.fillStyle = edge;
+    g.lineWidth = px * stroke;
+    g.strokeText(t, px * 0.05, px * 0.07);
+    g.strokeStyle = INK;
+    g.lineWidth = px * stroke * 0.7;
+    g.strokeText(t, 0, 0);
+    g.fillStyle = fill;
+    g.fillText(t, 0, 0);
+    g.restore();
+  }
+
+  draw(game, set) {
     this.clear();
     if (!game) return;
+    const g = this.g;
     g.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     this.now = performance.now();
-    this.drawTop(game);
-    if (game.mode === 'classic') this.drawClassic(game);
-    else this.drawRhythm(game, opts);
-    this.drawJudge(game);
+    this.set = set;
+    if (game.mode === 'classic') this.classic(game);
+    else if (game.mode === 'lanes') this.lanes(game);
+    else this.bubble(game);
+    this.top(game);
+    if (set.lyrics) this.lyrics(game);
+    this.judge(game);
+    this.countIn(game);
+    this.feverCut(game);
   }
 
-  // ---------------------------------------------------------------- 顶部
-  drawTop(game) {
+  // ------------------------------------------------------------ 顶部信息与排名
+  top(game) {
     const g = this.g;
-    const W = this.W;
-    // 进度条
-    const p = Math.max(0, Math.min(1, game.beat / game.meta.totalBeats));
-    g.fillStyle = 'rgba(255,255,255,0.08)';
-    g.fillRect(0, 0, W, 4);
-    const grad = g.createLinearGradient(0, 0, W, 0);
-    grad.addColorStop(0, game.song.color);
-    grad.addColorStop(1, game.song.color2);
-    g.fillStyle = grad;
-    g.fillRect(0, 0, W * p, 4);
-    // 歌名
-    g.textBaseline = 'top';
-    g.textAlign = 'left';
-    g.font = '700 20px "PingFang SC","Microsoft YaHei",sans-serif';
-    g.fillStyle = '#fff';
-    g.shadowColor = 'rgba(0,0,0,0.6)';
-    g.shadowBlur = 8;
-    g.fillText(game.song.title, 24, 20);
-    g.font = '500 13px "PingFang SC","Microsoft YaHei",sans-serif';
-    g.fillStyle = 'rgba(255,255,255,0.65)';
-    const modeName = game.mode === 'classic' ? '经典模式' : '节奏模式';
-    const diffName = { easy: '简单', normal: '普通', hard: '困难' }[game.diff];
-    g.fillText(`${modeName} · ${diffName} · BPM ${game.song.bpm}`, 24, 46);
-    // 分数
-    g.textAlign = 'right';
-    g.font = '800 34px "Segoe UI","PingFang SC",sans-serif';
-    const sg = g.createLinearGradient(0, 16, 0, 52);
-    sg.addColorStop(0, '#ffffff');
-    sg.addColorStop(1, game.song.color);
-    g.fillStyle = sg;
-    g.fillText(String(Math.round(game.shownScore)).padStart(7, '0'), W - 24, 16);
-    g.font = '600 12px "Segoe UI",sans-serif';
-    g.fillStyle = 'rgba(255,255,255,0.6)';
-    g.fillText('SCORE', W - 24, 54);
-    g.shadowBlur = 0;
-  }
-
-  // ---------------------------------------------------------------- 判定文字
-  drawJudge(game) {
-    const g = this.g;
-    const fx = game.fx;
-    const cx = this.W / 2;
-    const cy = this.H * (game.mode === 'classic' ? 0.4 : 0.42);
-    // 开场提示
-    if (game.mode === 'classic') {
-      const first = game.chart.rounds[0];
-      if (game.beat < first.startBeat - 2 && game.beat > -2) {
-        this.bigText('READY', cx, cy, 1, '#ffffff', game.song.color, 0.6 + 0.4 * Math.abs(Math.sin(game.beat * Math.PI)));
-      } else if (game.beat >= first.startBeat - 2 && game.beat < first.startBeat) {
-        this.bigText('GO!', cx, cy, 1.2, '#fff3a8', game.song.color2, 1);
-      }
-    } else if (game.beat < 4 && game.beat > -2) {
-      this.bigText('READY', cx, cy, 1, '#ffffff', game.song.color, 0.6 + 0.4 * Math.abs(Math.sin(game.beat * Math.PI)));
+    const { W, H, u } = this;
+    const p = clamp(game.t / game.endT);
+    const m = 22 * u;
+    // 进度线
+    g.fillStyle = 'rgba(16,18,46,.55)';
+    g.fillRect(0, 0, W, 5 * u);
+    g.fillStyle = game.song.colors[0];
+    g.fillRect(0, 0, W * p, 5 * u);
+    for (const s of game.map.sections) if (s.type === 'chorus') {
+      const x = W * clamp(game.bm.time(s.beat) / game.endT);
+      g.fillStyle = SUN;
+      g.fillRect(x - 1.5, 0, 3, 5 * u);
     }
-    if (!fx) return;
-    const age = (this.now - fx.at) / 1000;
-    if (age > 1.0) return;
-    const st = JUDGE_STYLE[fx.judge];
-    if (!st) return;
-    const pop = 1 + 0.45 * Math.exp(-age * 14);
-    const alpha = age < 0.7 ? 1 : 1 - (age - 0.7) / 0.3;
-    if (fx.finish) {
-      this.bigText('FINISH!', cx, cy - 70, pop * 1.4, '#fff7c0', '#ff6fd8', alpha);
-    }
-    this.bigText(st.text, cx, cy, pop * (fx.judge === 'perfect' ? 1.1 : 0.95), st.c1, st.c2, alpha, st.glow);
-    const g2 = this.g;
-    g2.save();
-    g2.globalAlpha = alpha;
-    g2.textAlign = 'center';
-    g2.textBaseline = 'middle';
-    if (fx.chain > 1 && fx.judge === 'perfect') {
-      g2.font = 'italic 900 26px "Segoe UI",sans-serif';
-      g2.fillStyle = '#fff3a8';
-      g2.shadowColor = '#ff7ad9';
-      g2.shadowBlur = 12;
-      g2.fillText(`x${fx.chain}`, cx + 150 * pop, cy - 26);
-    }
-    if (fx.combo > 1 && fx.judge !== 'miss' && fx.judge !== 'early') {
-      g2.font = '900 30px "Segoe UI",sans-serif';
-      g2.shadowColor = 'rgba(0,0,0,0.6)';
-      g2.shadowBlur = 8;
-      g2.fillStyle = '#ffffff';
-      g2.fillText(`${fx.combo}`, cx - 30, cy + 52);
-      g2.font = 'italic 800 16px "Segoe UI",sans-serif';
-      g2.fillStyle = 'rgba(255,255,255,0.8)';
-      g2.textAlign = 'left';
-      const w = g2.measureText(`${fx.combo}`).width;
-      g2.fillText('COMBO', cx - 30 + 22 + w * 0, cy + 54);
-    }
-    // 早晚提示
-    if (fx.dt && fx.judge !== 'perfect' && fx.judge !== 'miss') {
-      g2.textAlign = 'center';
-      g2.font = '700 13px "PingFang SC","Microsoft YaHei",sans-serif';
-      g2.fillStyle = fx.dt < 0 ? '#7fd4ff' : '#ff9a7a';
-      g2.fillText(fx.dt < 0 ? '偏早' : '偏晚', cx, cy - 40);
-    }
-    g2.restore();
-  }
-
-  bigText(text, x, y, scale, c1, c2, alpha = 1, glow) {
-    const g = this.g;
-    g.save();
-    g.translate(x, y);
-    g.scale(scale, scale);
-    g.globalAlpha = Math.max(0, alpha);
-    g.textAlign = 'center';
-    g.textBaseline = 'middle';
-    g.font = 'italic 900 64px "Segoe UI","Arial Black",sans-serif';
-    const grad = g.createLinearGradient(0, -30, 0, 30);
-    grad.addColorStop(0, c1);
-    grad.addColorStop(1, c2);
-    g.lineJoin = 'round';
-    g.shadowColor = glow || c2;
-    g.shadowBlur = 24;
-    g.lineWidth = 8;
-    g.strokeStyle = 'rgba(20,10,40,0.85)';
-    g.strokeText(text, 0, 0);
-    g.shadowBlur = 0;
-    g.fillStyle = grad;
-    g.fillText(text, 0, 0);
-    g.lineWidth = 1.5;
-    g.strokeStyle = 'rgba(255,255,255,0.7)';
-    g.strokeText(text, 0, 0);
-    g.restore();
-  }
-
-  // ---------------------------------------------------------------- 经典模式
-  drawClassic(game) {
-    const g = this.g;
-    const W = this.W;
-    const H = this.H;
-    const rounds = game.chart.rounds;
-    const R = game.chart.roundBeats;
-    const panelW = Math.min(880, W - 32);
-    const cx = W / 2;
-    const beat = game.beat;
-    // 当前展示回合
-    let idx = game.ri;
-    const r = rounds[idx];
-    const shownR = r && game.roundVisible(idx, beat) ? r : null;
-    // 面板底
-    const py = H - 190;
-    const grad = g.createLinearGradient(0, py, 0, H);
-    grad.addColorStop(0, 'rgba(10,6,30,0)');
-    grad.addColorStop(0.35, 'rgba(10,6,30,0.55)');
-    grad.addColorStop(1, 'rgba(10,6,30,0.85)');
-    g.fillStyle = grad;
-    g.fillRect(0, py, W, H - py);
-
-    // ---- 节拍条
-    const bw = panelW - 140;
-    const bx = cx - bw / 2;
-    const by = H - 62;
-    const bh = 22;
-    const ref = shownR || rounds[Math.min(idx, rounds.length - 1)] || rounds[rounds.length - 1];
-    const barStart = ref.hitBeat - (R - 0.5);
-    let f = (beat - barStart) / R;
-    const fHit = (R - 0.5) / R;
-    g.save();
-    rr(g, bx, by, bw, bh, bh / 2);
-    g.fillStyle = 'rgba(255,255,255,0.08)';
+    // 歌名贴纸
+    const y = 20 * u;
+    g.font = F(900, 23 * u);
+    const tw = g.measureText(game.song.title).width;
+    para(g, m, y, tw + 30 * u, 36 * u, 10 * u);
+    g.fillStyle = PAPER;
     g.fill();
-    g.lineWidth = 1.5;
-    g.strokeStyle = 'rgba(255,255,255,0.25)';
-    g.stroke();
-    g.clip();
-    // 填充进度
-    if (shownR && f > 0) {
-      const fg = g.createLinearGradient(bx, 0, bx + bw, 0);
-      fg.addColorStop(0, 'rgba(127,212,255,0.05)');
-      fg.addColorStop(1, game.song.color + 'aa');
-      g.fillStyle = fg;
-      g.fillRect(bx, by, bw * Math.min(f, 1), bh);
-    }
-    g.restore();
-    // 拍点刻度
-    for (let k = 0; k < R; k++) {
-      const x = bx + bw * ((k + 0.5) / R);
-      const isHit = k === R - 1;
-      const kb = barStart + k + 0.5;
-      const near = Math.exp(-Math.abs(beat - kb) * 6);
-      g.beginPath();
-      g.arc(x, by + bh / 2, isHit ? 0 : 3 + near * 2, 0, Math.PI * 2);
-      g.fillStyle = `rgba(255,255,255,${0.35 + near * 0.6})`;
-      g.fill();
-    }
-    // 判定点
-    const hx = bx + bw * fHit;
-    const hp = Math.exp(-Math.abs(beat - ref.hitBeat) * 4);
-    g.save();
-    g.shadowColor = game.song.color2;
-    g.shadowBlur = 18 + hp * 20;
-    g.lineWidth = 3;
-    g.strokeStyle = '#ffffff';
-    g.beginPath();
-    g.arc(hx, by + bh / 2, 17 + hp * 3, 0, Math.PI * 2);
-    g.stroke();
-    g.lineWidth = 2;
-    g.strokeStyle = game.song.color2;
-    g.beginPath();
-    g.arc(hx, by + bh / 2, 22 + hp * 5, 0, Math.PI * 2);
-    g.stroke();
-    g.restore();
-    g.font = '800 10px "Segoe UI",sans-serif';
-    g.textAlign = 'center';
-    g.textBaseline = 'middle';
-    g.fillStyle = '#fff';
-    g.fillText('SPACE', hx, by + bh / 2 + 36);
-    // 光标
-    if (shownR && f >= 0 && f <= 1.08) {
-      const x = bx + bw * Math.min(f, 1.05);
-      g.save();
-      const trail = g.createLinearGradient(x - 90, 0, x, 0);
-      trail.addColorStop(0, 'rgba(255,255,255,0)');
-      trail.addColorStop(1, 'rgba(255,255,255,0.55)');
-      g.fillStyle = trail;
-      g.fillRect(x - 90, by + 3, 90, bh - 6);
-      g.shadowColor = '#fff';
-      g.shadowBlur = 16;
-      g.fillStyle = '#ffffff';
-      rr(g, x - 3, by - 8, 6, bh + 16, 3);
-      g.fill();
-      g.restore();
-    }
-    // 等级 & 回合
+    g.fillStyle = INK;
     g.textAlign = 'left';
-    g.font = 'italic 900 26px "Segoe UI",sans-serif';
-    g.fillStyle = '#fff';
-    g.shadowColor = game.song.color;
-    g.shadowBlur = 10;
-    const lv = shownR ? shownR.level : ref.level;
-    g.fillText(`Lv.${lv}`, bx - 98, by + bh / 2);
-    g.shadowBlur = 0;
-    g.textAlign = 'right';
-    g.font = '700 12px "Segoe UI",sans-serif';
-    g.fillStyle = 'rgba(255,255,255,0.6)';
-    g.fillText(`${Math.min(idx + 1, rounds.length)}/${rounds.length}`, bx + bw + 98, by + bh / 2);
+    g.textBaseline = 'middle';
+    g.fillText(game.song.title, m + 19 * u, y + 19 * u);
+    g.font = F(700, 12.5 * u);
+    const sub = `${MODES[game.mode].name}  ${DIFFS[game.diff]}`;
+    const sw = g.measureText(sub).width;
+    para(g, m - 2 * u, y + 40 * u, sw + 24 * u, 21 * u, 6 * u);
+    g.fillStyle = INK;
+    g.fill();
+    g.fillStyle = SUN;
+    g.fillText(sub, m + 13 * u, y + 51 * u);
 
-    // ---- 箭头序列
-    if (shownR) {
-      const n = shownR.arrows.length;
-      const size = Math.min(58, (panelW - 40) / n - 8);
-      const gap = size + 10;
-      const ax0 = cx - (gap * (n - 1)) / 2;
-      const ay = H - 128;
-      const shakeAge = (this.now - shownR.shakeT) / 1000;
-      const shake = shakeAge < 0.3 ? Math.sin(shakeAge * 80) * 10 * (1 - shakeAge / 0.3) : 0;
-      if (shownR.finish) {
-        g.textAlign = 'center';
-        g.font = 'italic 900 18px "Segoe UI",sans-serif';
-        g.fillStyle = '#ffe680';
-        g.shadowColor = '#ff6fd8';
-        g.shadowBlur = 12;
-        g.fillText('★ FINISH MOVE ★', cx, ay - size / 2 - 18);
-        g.shadowBlur = 0;
+    // 分数
+    const X = W - Math.max(m + 52 * u, 76);
+    const s = String(Math.round(game.shown)).padStart(7, '0');
+    this.poster(s, X, y + 18 * u, 38 * u, PAPER, game.fever ? '#ff4f7a' : INK, { align: 'right', skew: -0.12, stroke: 0.14 });
+    const bw = 210 * u;
+    const by = y + 45 * u;
+    para(g, X - bw, by, bw, 9 * u, 4 * u);
+    g.fillStyle = 'rgba(16,18,46,.72)';
+    g.fill();
+    const acc = game.done ? game.accSum / game.done : 1;
+    const q = clamp(game.score / 1e6);
+    g.save();
+    para(g, X - bw, by, bw, 9 * u, 4 * u);
+    g.clip();
+    g.fillStyle = game.fever ? '#ff4f7a' : SUN;
+    g.fillRect(X - bw - 4, by, bw * q + 6, 9 * u);
+    g.restore();
+    g.font = F(900, 11 * u);
+    g.textAlign = 'center';
+    for (const [k, v] of [['B', 0.68], ['A', 0.82], ['S', 0.91]]) {
+      const x = X - bw + bw * v;
+      g.fillStyle = q >= v ? INK : 'rgba(255,253,243,.8)';
+      g.fillRect(x - 1, by, 2, 9 * u);
+      g.fillStyle = q >= v ? SUN : 'rgba(255,253,243,.65)';
+      g.fillText(k, x, by + 17 * u);
+    }
+    g.textAlign = 'right';
+    g.fillStyle = PAPER;
+    g.fillText((acc * 100).toFixed(1) + '%', X - bw - 8 * u, by + 5 * u);
+
+    // 团内实时排名
+    if (this.port || H < 420) return;
+    const R = game.ranking();
+    const rh = 33 * u;
+    const y0 = H * 0.27;
+    R.forEach((r, i) => {
+      const key = r.me ? 'me' : r.id;
+      const cur = this.rk.get(key) ?? i;
+      const n = cur + (i - cur) * 0.14;
+      this.rk.set(key, n);
+      const D = dancerById(r.id);
+      const yy = y0 + n * (rh + 5 * u);
+      const w = (r.me ? 178 : 158) * u;
+      para(g, -14 * u, yy, w, rh, 9 * u);
+      g.fillStyle = r.me ? PAPER : 'rgba(16,18,46,.74)';
+      g.fill();
+      g.fillStyle = D.color;
+      para(g, -14 * u, yy, 20 * u, rh, 9 * u);
+      g.fill();
+      g.textAlign = 'left';
+      g.font = F(900, 17 * u, true);
+      g.fillStyle = r.me ? INK : i === 0 ? SUN : 'rgba(255,253,243,.6)';
+      g.fillText(i + 1, 20 * u, yy + rh / 2 + 1);
+      g.font = F(900, 14 * u);
+      g.fillStyle = r.me ? INK : PAPER;
+      g.fillText(D.name, 40 * u, yy + rh / 2 + 1);
+      g.font = F(700, 12 * u);
+      g.textAlign = 'right';
+      g.fillStyle = r.me ? INK : 'rgba(255,253,243,.75)';
+      g.fillText(Math.round(r.score / 1000) + 'k', w - 12 * u, yy + rh / 2 + 1);
+    });
+  }
+
+  // FEVER 能量条（放在操作区上沿）
+  gauge(game, x, y, w) {
+    const g = this.g;
+    const u = this.u;
+    const h = 10 * u;
+    para(g, x, y, w, h, 6 * u);
+    g.fillStyle = 'rgba(16,18,46,.8)';
+    g.fill();
+    g.save();
+    para(g, x, y, w, h, 6 * u);
+    g.clip();
+    const v = game.gauge;
+    const f = !!game.fever;
+    g.fillStyle = f ? '#ff4f7a' : v >= 1 ? SUN : game.song.colors[0];
+    g.fillRect(x - 4, y, (w + 12) * v, h);
+    if (f || v >= 1) {
+      g.fillStyle = 'rgba(255,255,255,.5)';
+      const o = (this.now / 9) % 40;
+      for (let k = -40; k < w + 40; k += 40) {
+        para(g, x + k + o, y, 14, h, 6 * u);
+        g.fill();
       }
-      // 出现动画
-      shownR.appearAt = shownR.appearAt || this.now;
-      const appear = Math.min(1, (this.now - shownR.appearAt) / 160);
-      for (let k = 0; k < n; k++) {
-        const a = shownR.arrows[k];
-        const done = k < shownR.progress;
-        const cur = k === shownR.progress;
-        const x = ax0 + k * gap + shake;
-        const delay = Math.min(1, Math.max(0, appear * 1.6 - k * 0.06));
-        const y = ay + (1 - delay) * 20;
+    }
+    g.restore();
+    g.font = F(900, 13 * u, true);
+    g.textAlign = 'left';
+    g.textBaseline = 'alphabetic';
+    g.lineWidth = 4 * u;
+    g.lineJoin = 'round';
+    g.strokeStyle = INK;
+    const t = f ? 'FEVER!!' : 'FEVER';
+    g.strokeText(t, x + 8 * u, y - 4 * u);
+    g.fillStyle = f || v >= 1 ? SUN : PAPER;
+    g.fillText(t, x + 8 * u, y - 4 * u);
+    g.textBaseline = 'middle';
+  }
+
+  // ------------------------------------------------------------ 歌词（逐字填充）
+  lyrics(game) {
+    const L = game.map.lyrics;
+    const t = game.t;
+    let l = null;
+    for (const x of L) if (t >= x.t[0] - 0.55 && t < x.e + 0.35) l = x;
+    if (!l) return;
+    const g = this.g;
+    const { W, H, u } = this;
+    const px = (this.port ? 22 : 27) * u;
+    const y = this.port ? H * 0.115 : 44 * u;
+    const a = clamp(Math.min((t - l.t[0] + 0.55) / 0.25, (l.e + 0.35 - t) / 0.25));
+    g.save();
+    g.globalAlpha = a;
+    g.font = F(900, px);
+    g.textAlign = 'left';
+    g.lineJoin = 'round';
+    const ch = [...l.s];
+    const ws = ch.map((c) => g.measureText(c).width + px * 0.05);
+    let x = W / 2 - ws.reduce((s, w) => s + w, 0) / 2;
+    let k = 0;
+    ch.forEach((c, i) => {
+      const han = /[\u4e00-\u9fff]/.test(c);
+      let f = 0;
+      if (han) {
+        const t0 = l.t[k];
+        const t1 = l.t[k + 1] ?? l.e;
+        f = clamp((t - t0) / Math.max(0.06, Math.min(t1 - t0, 0.4)));
+        k++;
+      }
+      const pop = f > 0 && f < 1 ? Math.sin(f * Math.PI) * 5 * u : 0;
+      g.lineWidth = 6 * u;
+      g.strokeStyle = INK;
+      g.strokeText(c, x, y - pop);
+      g.fillStyle = PAPER;
+      g.fillText(c, x, y - pop);
+      if (f > 0) {
         g.save();
-        g.globalAlpha = delay;
-        g.translate(x, y);
-        const s = size * (cur ? 1.08 : 1) * (done ? 0.92 : 1);
-        // 底座
-        rr(g, -s / 2, -s / 2, s, s, s * 0.24);
-        let fill;
-        if (done) {
-          fill = g.createLinearGradient(0, -s / 2, 0, s / 2);
-          fill.addColorStop(0, '#fff6b0');
-          fill.addColorStop(1, '#ffae3d');
-        } else if (a.rev) {
-          fill = g.createLinearGradient(0, -s / 2, 0, s / 2);
-          fill.addColorStop(0, '#ff8a8a');
-          fill.addColorStop(1, '#c4204a');
-        } else {
-          fill = g.createLinearGradient(0, -s / 2, 0, s / 2);
-          fill.addColorStop(0, '#9fe7ff');
-          fill.addColorStop(1, '#3a6dff');
-        }
-        g.shadowColor = done ? '#ffcf5a' : a.rev ? '#ff4f7a' : '#4fb8ff';
-        g.shadowBlur = done ? 18 : cur ? 16 : 6;
-        g.fillStyle = fill;
-        g.fill();
-        g.shadowBlur = 0;
-        g.lineWidth = 2;
-        g.strokeStyle = 'rgba(255,255,255,0.8)';
-        g.stroke();
-        // 高光
-        rr(g, -s / 2 + 3, -s / 2 + 3, s - 6, s * 0.38, s * 0.18);
-        g.fillStyle = 'rgba(255,255,255,0.25)';
-        g.fill();
-        // 箭头（显示的是方向；反向箭头需按相反方向）
-        g.rotate(ROT[a.dir]);
-        arrowPath(g, s * 0.78);
-        g.fillStyle = done ? '#7a3b00' : '#ffffff';
-        g.fill();
-        g.lineWidth = 1.5;
-        g.strokeStyle = done ? 'rgba(255,255,255,0.4)' : 'rgba(0,30,80,0.5)';
-        g.stroke();
+        g.beginPath();
+        g.rect(x, y - px, ws[i] * f, px * 2);
+        g.clip();
+        g.fillStyle = SUN;
+        g.fillText(c, x, y - pop);
         g.restore();
       }
-      if (shownR.progress === n) {
-        g.textAlign = 'center';
-        g.font = '800 13px "PingFang SC","Microsoft YaHei",sans-serif';
-        g.fillStyle = '#ffe680';
-        g.fillText('在光标到达圆圈时按 SPACE！', cx, ay + size / 2 + 18);
-      } else if (shownR.arrows.some((a) => a.rev)) {
-        g.textAlign = 'center';
-        g.font = '600 12px "PingFang SC","Microsoft YaHei",sans-serif';
-        g.fillStyle = 'rgba(255,160,170,0.85)';
-        g.fillText('红色箭头 = 反向按键', cx, ay + size / 2 + 18);
-      }
-    }
+      x += ws[i];
+    });
+    g.restore();
   }
 
-  // ---------------------------------------------------------------- 节奏模式
-  drawRhythm(game, opts) {
-    const g = this.g;
-    const W = this.W;
-    const H = this.H;
-    const t = game.t;
-    const laneW = Math.min(1100, W - 40);
-    const lx = (W - laneW) / 2;
-    const ly = H - 132;
-    const lh = 92;
-    const cyL = ly + lh / 2;
-    const jx = lx + 90;
-    const speed = 520 * (opts.speed || 1);
-    // 背板
-    const bg = g.createLinearGradient(0, ly - 30, 0, H);
-    bg.addColorStop(0, 'rgba(10,6,30,0)');
-    bg.addColorStop(0.3, 'rgba(10,6,30,0.6)');
-    bg.addColorStop(1, 'rgba(10,6,30,0.85)');
-    g.fillStyle = bg;
-    g.fillRect(0, ly - 30, W, H - ly + 30);
-    g.save();
-    rr(g, lx, ly, laneW, lh, lh / 2);
-    const lg = g.createLinearGradient(lx, 0, lx + laneW, 0);
-    lg.addColorStop(0, 'rgba(255,255,255,0.14)');
-    lg.addColorStop(1, 'rgba(255,255,255,0.03)');
-    g.fillStyle = lg;
-    g.fill();
-    g.lineWidth = 1.5;
-    g.strokeStyle = 'rgba(255,255,255,0.22)';
-    g.stroke();
-    g.clip();
-    // 小节线
-    const spb = game.spb;
-    const b0 = Math.floor(game.beat);
-    for (let b = b0; b < b0 + 40; b++) {
-      const bt = game.timeOf(b);
-      const x = jx + (bt - t) * speed;
-      if (x > lx + laneW) break;
-      if (x < lx) continue;
-      g.fillStyle = b % 4 === 0 ? 'rgba(255,255,255,0.22)' : 'rgba(255,255,255,0.07)';
-      g.fillRect(x - 1, ly + 8, 2, lh - 16);
-    }
-    g.restore();
-    // 判定圈
-    const flashSpace = Math.exp(-(this.now - game.keyFlash[4]) / 90);
-    const beatPulse = Math.exp(-((game.beat % 1) + 1) % 1 * 5);
-    g.save();
-    g.shadowColor = game.song.color;
-    g.shadowBlur = 20 + 20 * beatPulse;
-    g.lineWidth = 4;
-    g.strokeStyle = '#fff';
-    g.beginPath();
-    g.arc(jx, cyL, 36 + beatPulse * 2, 0, Math.PI * 2);
-    g.stroke();
-    g.restore();
-    g.lineWidth = 2;
-    g.strokeStyle = game.song.color2;
-    g.beginPath();
-    g.arc(jx, cyL, 44, 0, Math.PI * 2);
-    g.stroke();
-    // 按键闪光
-    for (let d = 0; d < 4; d++) {
-      const fl = Math.exp(-(this.now - game.keyFlash[d]) / 110);
-      if (fl < 0.02) continue;
-      g.save();
-      g.globalAlpha = fl;
-      g.fillStyle = DIR_COLORS[d];
-      g.beginPath();
-      g.arc(jx, cyL, 34, 0, Math.PI * 2);
-      g.fill();
-      g.restore();
-    }
-    if (flashSpace > 0.02) {
-      g.save();
-      g.globalAlpha = flashSpace * 0.8;
-      g.fillStyle = '#ffd76e';
-      g.beginPath();
-      g.arc(jx, cyL, 40, 0, Math.PI * 2);
-      g.fill();
-      g.restore();
-    }
-    // 音符（从远到近绘制）
-    const notes = game.chart.notes;
-    const vis = [];
-    for (let i = game.ni; i < notes.length; i++) {
-      const n = notes[i];
-      const x = jx + (n.t - t) * speed;
-      if (x > lx + laneW + 60) break;
-      vis.push([n, x]);
-    }
-    for (let k = vis.length - 1; k >= 0; k--) {
-      const [n, x] = vis[k];
-      if (n.done && n.result !== 'miss') continue;
-      const missFade = n.result === 'miss' ? Math.max(0, 1 - (t - n.t - WIN.bad) * 4) : 1;
-      if (missFade <= 0) continue;
-      g.save();
-      g.globalAlpha = missFade * (n.result === 'miss' ? 0.4 : 1);
-      if (n.type === 'hold') {
-        const xe = jx + (n.endT - t) * speed;
-        const xs = n.holding ? jx : x;
-        const hg = g.createLinearGradient(xs, 0, xe, 0);
-        hg.addColorStop(0, DIR_COLORS[n.dir] + 'dd');
-        hg.addColorStop(1, DIR_COLORS[n.dir] + '55');
-        g.fillStyle = hg;
-        rr(g, xs, cyL - 12, Math.max(0, xe - xs), 24, 12);
-        g.fill();
-        if (n.holding) {
-          g.shadowColor = DIR_COLORS[n.dir];
-          g.shadowBlur = 25;
-          g.fill();
-          g.shadowBlur = 0;
-        }
-        this.noteHead(n, n.holding ? jx : x, cyL, 0);
-      } else {
-        this.noteHead(n, x, cyL, 0);
+  // ------------------------------------------------------------ 判定字与连击
+  judge(game) {
+    const fx = game.fx;
+    if (!fx) return;
+    const age = (this.now - fx.at) / 1000;
+    const { W, H, u } = this;
+    const x = this.port ? W * 0.5 : game.mode === 'bubble' ? W * 0.5 : W * 0.785;
+    const y = this.port ? H * 0.2 : game.mode === 'bubble' ? H * 0.17 : H * 0.44;
+    if (age < 0.85) {
+      const st = J[fx.judge];
+      const pop = age < 0.13 ? lerp(1.75, 1, outBack(age / 0.13)) : 1;
+      const a = age < 0.6 ? 1 : 1 - (age - 0.6) / 0.25;
+      const dy = fx.judge === 'miss' ? age * 26 : -Math.max(0, age - 0.5) * 40;
+      const big = fx.finish ? 1.35 : fx.judge === 'perfect' ? 1.08 : 0.92;
+      this.poster(st[0], x, y + dy, 50 * u * big, st[1], st[2], { a, sc: pop });
+      if (fx.finish) this.poster('终结舞步!', x, y - 58 * u + dy, 34 * u, PAPER, '#ff4f7a', { a, sc: pop });
+      if (fx.dt && fx.judge !== 'perfect' && fx.judge !== 'miss' && fx.judge !== 'early') {
+        const g = this.g;
+        g.globalAlpha = a;
+        g.font = F(900, 13 * u);
+        g.textAlign = 'center';
+        g.lineWidth = 4 * u;
+        g.strokeStyle = INK;
+        const s = fx.dt < 0 ? '偏早' : '偏晚';
+        g.strokeText(s, x, y - 36 * u);
+        g.fillStyle = fx.dt < 0 ? '#7fe6ff' : '#ffa07a';
+        g.fillText(s, x, y - 36 * u);
+        g.globalAlpha = 1;
       }
-      g.restore();
     }
-    // 按键提示
-    g.textAlign = 'center';
-    g.textBaseline = 'middle';
-    const keys = ['←', '↓', '↑', '→', 'SPACE'];
-    const kx0 = W / 2 - 150;
-    for (let i = 0; i < 5; i++) {
-      const fl = Math.exp(-(this.now - game.keyFlash[i]) / 120);
-      const w = i === 4 ? 80 : 34;
-      const x = i === 4 ? kx0 + 4 * 44 + 40 : kx0 + i * 44 + 17;
-      const y = H - 22;
-      rr(g, x - w / 2, y - 13, w, 26, 7);
-      g.fillStyle = `rgba(255,255,255,${0.08 + fl * 0.5})`;
-      g.fill();
-      g.strokeStyle = i === 4 ? '#ffd76e' : DIR_COLORS[i];
-      g.lineWidth = 1.5;
-      g.stroke();
-      g.font = i === 4 ? '800 11px "Segoe UI",sans-serif' : '800 15px "Segoe UI",sans-serif';
-      g.fillStyle = '#fff';
-      g.fillText(keys[i], x, y + 1);
-    }
-  }
-
-  noteHead(n, x, y) {
-    const g = this.g;
-    if (n.type === 'space') {
-      const w = 92;
-      const h = 54;
-      const grad = g.createLinearGradient(0, y - h / 2, 0, y + h / 2);
-      grad.addColorStop(0, '#fff5c4');
-      grad.addColorStop(1, '#ff9d2e');
-      g.shadowColor = '#ffb84a';
-      g.shadowBlur = 16;
-      rr(g, x - w / 2, y - h / 2, w, h, h / 2);
-      g.fillStyle = grad;
-      g.fill();
-      g.shadowBlur = 0;
-      g.lineWidth = 2.5;
-      g.strokeStyle = '#fff';
-      g.stroke();
-      g.font = 'italic 900 15px "Segoe UI",sans-serif';
+    if (game.combo > 1) {
+      const k = age < 0.12 ? 1 + 0.22 * (1 - age / 0.12) : 1;
+      const hot = game.combo >= 100 ? '#ff7a9c' : game.combo >= 50 ? SUN : PAPER;
+      const cy = y + 62 * u;
+      this.poster(String(game.combo), x, cy, 58 * u, hot, INK, { sc: k, stroke: 0.13 });
+      const g = this.g;
+      g.font = F(900, 14 * u, true);
       g.textAlign = 'center';
-      g.textBaseline = 'middle';
-      g.fillStyle = '#7a3600';
-      g.fillText('SPACE', x, y + 1);
+      g.lineWidth = 4 * u;
+      g.strokeStyle = INK;
+      g.strokeText('COMBO', x, cy + 38 * u);
+      g.fillStyle = PAPER;
+      g.fillText('COMBO', x, cy + 38 * u);
+    }
+  }
+
+  countIn(game) {
+    const { W, H, u } = this;
+    const b = game.beat;
+    const first = game.mode === 'classic' ? game.chart.rounds[0].start - 1 : game.chart.notes[0].beat;
+    const left = first - b;
+    if (left > 8 || left < -0.6) {
+      if (left > 8) {
+        const a = clamp((game.t + game.lead) / 0.4);
+        this.poster(game.song.title, W / 2, H * 0.4, 76 * u, PAPER, game.song.colors[1], { a, sc: lerp(1.2, 1, a) });
+      }
       return;
     }
-    const r = 30;
-    const col = DIR_COLORS[n.dir];
-    const grad = g.createRadialGradient(x - 8, y - 10, 2, x, y, r);
-    grad.addColorStop(0, '#ffffff');
-    grad.addColorStop(0.35, col);
-    grad.addColorStop(1, col);
-    g.shadowColor = col;
-    g.shadowBlur = 14;
-    g.beginPath();
-    g.arc(x, y, r, 0, Math.PI * 2);
-    g.fillStyle = grad;
-    g.fill();
-    g.shadowBlur = 0;
-    g.lineWidth = 2.5;
-    g.strokeStyle = '#ffffff';
-    g.stroke();
+    const n = Math.ceil(left);
+    if (n > 4) {
+      this.poster(game.song.title, W / 2, H * 0.4, 76 * u, PAPER, game.song.colors[1], { a: clamp(left - 4) });
+      return;
+    }
+    const f = 1 - (left - Math.floor(left));
+    const t = n > 1 ? String(n - 1) : 'GO!';
+    if (n < 1 && left < -0.4) return;
+    this.poster(t, W / 2, H * 0.4, (n > 1 ? 110 : 130) * u, n > 1 ? PAPER : SUN, game.song.colors[n > 1 ? 0 : 1], { sc: lerp(1.35, 1, clamp(f * 4)), a: clamp(3 - f * 2.6) });
+  }
+
+  // FEVER 开场横幅
+  feverCut(game) {
+    if (!game.feverAt) return;
+    const a = (this.now - game.feverAt) / 1000;
+    if (a > 1.25) return;
+    const g = this.g;
+    const { W, H, u } = this;
+    const k = a < 0.16 ? a / 0.16 : a > 0.95 ? 1 - (a - 0.95) / 0.3 : 1;
+    const h = 128 * u * k;
+    const y = H * 0.4;
     g.save();
-    g.translate(x, y);
-    g.rotate(ROT[n.dir]);
-    arrowPath(g, 34);
-    g.fillStyle = 'rgba(20,10,40,0.85)';
-    g.fill();
+    g.translate(0, y);
+    g.transform(1, -0.055, 0, 1, 0, W * 0.0275);
+    g.fillStyle = '#ff4f7a';
+    g.fillRect(0, -h / 2 - 9 * u * k, W, h + 18 * u * k);
+    g.fillStyle = SUN;
+    g.fillRect(0, -h / 2, W, h);
+    g.beginPath();
+    g.rect(0, -h / 2, W, h);
+    g.clip();
+    g.font = F(900, 118 * u);
+    g.textBaseline = 'middle';
+    g.textAlign = 'left';
+    g.fillStyle = INK;
+    const w = g.measureText('FEVER TIME  ').width;
+    let x = -((a * 520 * u) % w);
+    for (; x < W; x += w) g.fillText('FEVER TIME  ', x, 6 * u);
     g.restore();
+  }
+
+  // ------------------------------------------------------------ 经典模式
+  classic(game) {
+    const g = this.g;
+    const { W, H, u, now } = this;
+    const R = game.chart.rounds;
+    const i = Math.min(game.ri, R.length - 1);
+    const r = R[i];
+    const live = game.ri < R.length && game.visible(game.ri);
+    const pw = Math.min(860 * u, this.pad && !this.port ? W - 390 : W - 30);
+    const x0 = (W - pw) / 2;
+    const by = this.pad && this.port ? H - 196 : H - 74 * u;
+    // 底板
+    const top = by - 104 * u;
+    para(g, x0 - 16 * u, top, pw + 24 * u, 150 * u, 16 * u);
+    g.fillStyle = 'rgba(16,18,46,.78)';
+    g.fill();
+    para(g, x0 - 16 * u, top, 9 * u, 150 * u, 16 * u);
+    g.fillStyle = r.finish ? '#ff4f7a' : game.song.colors[0];
+    g.fill();
+    this.gauge(game, x0 + 14 * u, top - 15 * u, 260 * u);
+
+    // 节拍条
+    const bw = pw - 150 * u;
+    const bx = x0 + 76 * u;
+    const h = 20 * u;
+    const f = (game.beat - (r.hit - r.len + 0.5)) / r.len;
+    const fh = (r.len - 0.5) / r.len;
+    para(g, bx, by, bw, h, 7 * u);
+    g.fillStyle = 'rgba(255,253,243,.14)';
+    g.fill();
+    g.save();
+    para(g, bx, by, bw, h, 7 * u);
+    g.clip();
+    if (live) {
+      g.fillStyle = r.progress >= r.arrows.length ? SUN : game.song.colors[0];
+      g.fillRect(bx - 4, by, bw * clamp(f) + 4, h);
+    }
+    g.restore();
+    for (let k = 0; k < r.len - 1; k++) {
+      const x = bx + (bw * (k + 0.5)) / r.len;
+      const n = Math.exp(-Math.abs(game.beat - (r.hit - r.len + 1 + k)) * 5);
+      g.fillStyle = `rgba(255,253,243,${0.4 + n * 0.6})`;
+      para(g, x - 2 * u, by + (5 - n * 5) * u, 4 * u, h - (10 - n * 10) * u, 2 * u);
+      g.fill();
+    }
+    const hx = bx + bw * fh + 3 * u;
+    const near = Math.exp(-Math.abs(game.beat - r.hit) * 4);
+    const cy = by + h / 2;
+    g.beginPath();
+    g.arc(hx, cy, (21 + near * 5) * u, 0, 7);
+    g.fillStyle = INK;
+    g.fill();
+    g.lineWidth = 5 * u;
+    g.strokeStyle = SUN;
+    g.stroke();
+    g.font = F(900, 9.5 * u);
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.fillStyle = PAPER;
+    g.fillText('SPACE', hx, cy + 0.5);
+    if (live && f > -0.05 && f < 1.1) {
+      const x = bx + bw * f + 3 * u;
+      para(g, x - 4 * u, by - 9 * u, 8 * u, h + 18 * u, 5 * u);
+      g.fillStyle = PAPER;
+      g.fill();
+      g.lineWidth = 2.5 * u;
+      g.strokeStyle = INK;
+      g.stroke();
+    }
+    g.textAlign = 'left';
+    g.font = F(900, 24 * u, true);
+    g.fillStyle = SUN;
+    g.fillText('Lv' + r.level, x0 + 8 * u, by + h / 2);
+    g.textAlign = 'right';
+    g.font = F(700, 12 * u);
+    g.fillStyle = 'rgba(255,253,243,.6)';
+    g.fillText(`${Math.min(game.ri + 1, R.length)}/${R.length}`, x0 + pw - 4 * u, by + h / 2);
+
+    if (!live) return;
+    const n = r.arrows.length;
+    const s = Math.min(56 * u, (pw - 30 * u) / n - 7 * u);
+    const gap = s + 8 * u;
+    r.born = r.born || now;
+    const born = (now - r.born) / 1000;
+    const sh = (now - (r.shake || -1e9)) / 1000;
+    const sx = sh < 0.3 ? Math.sin(sh * 85) * 11 * u * (1 - sh / 0.3) : 0;
+    const ay = by - 51 * u;
+    for (let k = 0; k < n; k++) {
+      const a = r.arrows[k];
+      const done = k < r.progress;
+      const cur = k === r.progress;
+      const inT = clamp((born - k * 0.022) / 0.15);
+      const x = W / 2 + (k - (n - 1) / 2) * gap + sx;
+      const hit = done && a.at ? clamp((now - a.at) / 160) : 1;
+      const z = (cur ? 1.1 : 1) * (done ? 1 + 0.3 * (1 - hit) : 1) * (0.6 + 0.4 * outBack(inT));
+      g.save();
+      g.globalAlpha = inT;
+      g.translate(x, ay);
+      g.scale(z, z);
+      g.transform(1, 0, -0.1, 1, 0, 0);
+      rr(g, -s / 2 + 3 * u, -s / 2 + 5 * u, s, s, s * 0.2);
+      g.fillStyle = INK;
+      g.fill();
+      rr(g, -s / 2, -s / 2, s, s, s * 0.2);
+      g.fillStyle = sh < 0.25 ? '#ff4f7a' : done ? SUN : a.rev ? '#ff4060' : PAPER;
+      g.fill();
+      if (cur) {
+        g.lineWidth = 4 * u;
+        g.strokeStyle = game.song.colors[0];
+        g.stroke();
+      }
+      g.transform(1, 0, 0.1, 1, 0, 0);
+      g.rotate(ROT[a.dir]);
+      arrow(g, s * 0.66);
+      g.fillStyle = done ? '#a86a00' : a.rev ? PAPER : INK;
+      g.fill();
+      g.restore();
+    }
+    if (r.finish) this.poster('终结回合', x0 + pw - 60 * u, top - 14 * u, 25 * u, SUN, '#ff4f7a');
+    else if (r.arrows.some((a) => a.rev)) {
+      g.textAlign = 'right';
+      g.font = F(700, 12 * u);
+      g.lineWidth = 4 * u;
+      g.strokeStyle = INK;
+      g.strokeText('红色箭头按反方向', x0 + pw, top - 9 * u);
+      g.fillStyle = '#ff9aa8';
+      g.fillText('红色箭头按反方向', x0 + pw, top - 9 * u);
+    }
+  }
+
+  // ------------------------------------------------------------ 四键：透视轨道
+  lanes(game) {
+    const g = this.g;
+    const { W, H, u, now, port } = this;
+    const lead = 1.05 / this.set.speed;
+    const t = game.t;
+    const cx = W / 2;
+    const yT = H * (port ? 0.42 : 0.47);
+    const yJ = H * (port ? 0.8 : 0.885);
+    const wB = Math.min(port ? W * 0.49 : 300 * u, W * 0.49);
+    const wT = wB * 0.24;
+    const K = 3.4;
+    const e1 = 1 / (1 + K);
+    const S = (p) => (1 / (1 + K * p) - e1) / (1 - e1); // p: 1 远 → 0 判定线
+    const Y = (s) => yT + (yJ - yT) * s;
+    const X = (l, s) => cx + (l / 2 - 1) * lerp(wT, wB, s);
+    this.lane = { cx, yJ, wB };
+    // 轨道底
+    const sE = (H - yT) / (yJ - yT);
+    const bg = g.createLinearGradient(0, yT, 0, H);
+    bg.addColorStop(0, 'rgba(16,18,46,0)');
+    bg.addColorStop(0.3, 'rgba(16,18,46,.62)');
+    bg.addColorStop(1, 'rgba(16,18,46,.9)');
+    g.beginPath();
+    g.moveTo(X(0, 0), yT);
+    g.lineTo(X(4, 0), yT);
+    g.lineTo(X(4, sE), Y(sE));
+    g.lineTo(X(0, sE), Y(sE));
+    g.closePath();
+    g.fillStyle = bg;
+    g.fill();
+    // 按下时整轨亮起
+    for (let l = 0; l < 4; l++) {
+      const fl = game.held.has(l) ? 0.8 : Math.exp(-(now - game.flash[l]) / 110);
+      if (fl < 0.03) continue;
+      const lg = g.createLinearGradient(0, yT, 0, yJ);
+      lg.addColorStop(0, LANES[l] + '00');
+      lg.addColorStop(1, LANES[l]);
+      g.globalAlpha = fl * 0.45;
+      g.fillStyle = lg;
+      g.beginPath();
+      g.moveTo(X(l, 0), yT);
+      g.lineTo(X(l + 1, 0), yT);
+      g.lineTo(X(l + 1, 1), yJ);
+      g.lineTo(X(l, 1), yJ);
+      g.fill();
+      g.globalAlpha = 1;
+    }
+    const ln = g.createLinearGradient(0, yT, 0, yJ);
+    ln.addColorStop(0, 'rgba(255,253,243,0)');
+    ln.addColorStop(1, 'rgba(255,253,243,.55)');
+    for (let l = 0; l <= 4; l++) {
+      g.strokeStyle = l % 4 === 0 ? (game.fever ? '#ff4f7a' : game.song.colors[0]) : ln;
+      g.lineWidth = (l % 4 === 0 ? 4 : 1.5) * u;
+      g.beginPath();
+      g.moveTo(X(l, 0), yT);
+      g.lineTo(X(l, sE), Y(sE));
+      g.stroke();
+    }
+    // 小节线
+    for (let b = Math.max(0, Math.ceil(game.beat / 4) * 4); ; b += 4) {
+      const p = (game.bm.time(b) - t) / lead;
+      if (p > 1 || b > game.bm.n) break;
+      const s = S(p);
+      g.fillStyle = `rgba(255,253,243,${0.12 + 0.3 * s})`;
+      g.fillRect(X(0, s), Y(s) - 1, X(4, s) - X(0, s), 1 + 2 * s);
+    }
+    // 判定线
+    const beat = Math.exp(-(((game.beat % 1) + 1) % 1) * 5);
+    g.fillStyle = INK;
+    g.fillRect(cx - wB - 6 * u, yJ - 6 * u, wB * 2 + 12 * u, 12 * u);
+    g.fillStyle = PAPER;
+    g.fillRect(cx - wB - 6 * u, yJ - 2.5 * u - beat * 1.5 * u, wB * 2 + 12 * u, 5 * u + beat * 3 * u);
+    // 音符
+    const N = game.chart.notes;
+    const vis = [];
+    for (let i = game.ni; i < N.length; i++) {
+      const n = N[i];
+      if ((n.t - t) / lead > 1) break;
+      if (n.done && n.result !== 'miss') continue;
+      vis.push(n);
+    }
+    for (let q = vis.length - 1; q >= 0; q--) {
+      const n = vis[q];
+      const l = n.lane;
+      let p = (n.t - t) / lead;
+      const miss = n.result === 'miss';
+      if (p < -0.16) continue;
+      if (n.end) {
+        const a = n.holding ? 0 : Math.max(p, -0.14);
+        const b = Math.min(1, (n.te - t) / lead);
+        if (b > a) {
+          const s0 = S(a);
+          const s1 = S(b);
+          g.globalAlpha = miss ? 0.25 : n.holding ? 0.95 : 0.7;
+          g.fillStyle = LANES[l];
+          g.beginPath();
+          const pad = 0.17;
+          g.moveTo(X(l + pad, s0), Y(s0));
+          g.lineTo(X(l + 1 - pad, s0), Y(s0));
+          g.lineTo(X(l + 1 - pad, s1), Y(s1));
+          g.lineTo(X(l + pad, s1), Y(s1));
+          g.fill();
+          g.globalAlpha = 1;
+        }
+        if (n.holding) p = 0;
+      }
+      const s = S(p);
+      const y = Y(s);
+      const xa = X(l + 0.07, s);
+      const xb = X(l + 0.93, s);
+      const h = Math.max(3, 23 * u * (0.25 + 0.75 * s));
+      g.globalAlpha = miss ? 0.3 : clamp((1 - p) * 6);
+      if (n.dbl) {
+        const m = vis.find((o) => o !== n && o.beat === n.beat);
+        if (m && m.lane > l) {
+          g.fillStyle = SUN;
+          g.fillRect(xb, y - h * 0.13, X(m.lane + 0.07, s) - xb, h * 0.26);
+        }
+      }
+      rr(g, xa, y - h / 2 + h * 0.16, xb - xa, h, h * 0.4);
+      g.fillStyle = INK;
+      g.fill();
+      rr(g, xa, y - h / 2, xb - xa, h, h * 0.4);
+      g.fillStyle = n.dbl ? SUN : LANES[l];
+      g.fill();
+      rr(g, xa + (xb - xa) * 0.14, y - h * 0.15, (xb - xa) * 0.72, h * 0.3, h * 0.15);
+      g.fillStyle = PAPER;
+      g.fill();
+      g.globalAlpha = 1;
+    }
+    this.hitFx(game, (n) => [X(n.lane + 0.5, 1), yJ], 150 * u);
+    for (const n of N.slice(game.ni, game.ni + 8)) if (n.holding) {
+      const r = (110 + 26 * Math.sin(now / 40)) * u;
+      g.globalCompositeOperation = 'lighter';
+      g.drawImage(this.glows[n.lane], X(n.lane + 0.5, 1) - r / 2, yJ - r / 2, r, r);
+      g.globalCompositeOperation = 'source-over';
+    }
+    // 键帽
+    const ky = Math.min(H - 20 * u, yJ + 36 * u);
+    for (let l = 0; l < 4; l++) {
+      const dn = game.held.has(l) || now - game.flash[l] < 90;
+      const x = X(l + 0.5, 1.06);
+      para(g, x - 25 * u, ky - 15 * u + (dn ? 3 * u : 0), 46 * u, 30 * u, 5 * u);
+      g.fillStyle = dn ? LANES[l] : 'rgba(255,253,243,.14)';
+      g.fill();
+      g.font = F(900, 17 * u);
+      g.textAlign = 'center';
+      g.fillStyle = dn ? INK : PAPER;
+      g.fillText(KEYS[l], x, ky + 1 + (dn ? 3 * u : 0));
+    }
+    this.gauge(game, cx - wB - 6 * u - (port ? 0 : 250 * u), port ? yT - 26 * u : yJ - 2 * u, 220 * u);
+  }
+
+  hitFx(game, pos, size) {
+    const g = this.g;
+    const now = this.now;
+    g.globalCompositeOperation = 'lighter';
+    for (let i = game.hits.length - 1; i >= 0; i--) {
+      const h = game.hits[i];
+      const a = (now - h.at) / 300;
+      if (a > 1) {
+        game.hits.splice(i, 1);
+        continue;
+      }
+      const [x, y] = pos(h.n);
+      const r = size * (0.5 + a * 0.9) * (h.j === 'perfect' ? 1.15 : 0.85);
+      g.globalAlpha = (1 - a) * 0.95;
+      g.drawImage(h.j === 'perfect' ? this.sun : this.glows[h.n.lane], x - r / 2, y - r / 2, r, r);
+      g.lineWidth = 5 * this.u * (1 - a);
+      g.strokeStyle = h.j === 'perfect' ? SUN : LANES[h.n.lane];
+      g.beginPath();
+      g.arc(x, y, size * (0.16 + a * 0.4), 0, 7);
+      g.stroke();
+      for (let k = 0; k < 6; k++) {
+        const an = k * 1.047 + h.n.i;
+        const d0 = size * (0.2 + a * 0.45);
+        g.beginPath();
+        g.moveTo(x + Math.cos(an) * d0, y + Math.sin(an) * d0);
+        g.lineTo(x + Math.cos(an) * (d0 + size * 0.13 * (1 - a)), y + Math.sin(an) * (d0 + size * 0.13 * (1 - a)));
+        g.stroke();
+      }
+    }
+    g.globalAlpha = 1;
+    g.globalCompositeOperation = 'source-over';
+  }
+
+  // ------------------------------------------------------------ 泡泡模式
+  bubble(game) {
+    const g = this.g;
+    const { W, H, u, now } = this;
+    const lead = 1.15 / this.set.speed;
+    const r = Math.min(W, H) * (this.port ? 0.105 : 0.075);
+    game.bubbleR = r / H;
+    const N = game.chart.notes;
+    const vis = [];
+    for (let i = game.ni; i < N.length; i++) {
+      const n = N[i];
+      if (n.t - game.t > lead) break;
+      if (n.done && n.result !== 'miss') continue;
+      vis.push(n);
+    }
+    // 连线：引导下一个落点
+    for (let i = 0; i < vis.length - 1; i++) {
+      const a = vis[i];
+      const b = vis[i + 1];
+      if (a.lane !== b.lane || a.done) continue;
+      const dx = (b.x - a.x) * W;
+      const dy = (b.y - a.y) * H;
+      const d = Math.hypot(dx, dy) || 1;
+      if (d < r * 2.3) continue;
+      g.strokeStyle = 'rgba(255,253,243,.55)';
+      g.lineWidth = 3 * u;
+      g.setLineDash([3 * u, 9 * u]);
+      g.lineCap = 'round';
+      g.beginPath();
+      g.moveTo(a.x * W + (dx / d) * r * 1.15, a.y * H + (dy / d) * r * 1.15);
+      g.lineTo(b.x * W - (dx / d) * r * 1.15, b.y * H - (dy / d) * r * 1.15);
+      g.stroke();
+      g.setLineDash([]);
+      g.lineCap = 'butt';
+    }
+    for (let q = vis.length - 1; q >= 0; q--) {
+      const n = vis[q];
+      const p = (n.t - game.t) / lead;
+      const x = n.x * W;
+      const y = n.y * H;
+      const miss = n.result === 'miss';
+      const a = miss ? clamp(1 - (game.t - n.t - WIN.bad) * 5) * 0.4 : clamp((1 - p) * 4.5);
+      if (a <= 0) continue;
+      const z = 0.7 + 0.3 * outBack(clamp((1 - p) * 4));
+      const c = LANES[n.lane];
+      g.globalAlpha = a;
+      g.beginPath();
+      g.arc(x + 3 * u, y + 5 * u, r * z, 0, 7);
+      g.fillStyle = 'rgba(16,18,46,.65)';
+      g.fill();
+      g.beginPath();
+      g.arc(x, y, r * z, 0, 7);
+      g.fillStyle = c;
+      g.fill();
+      g.lineWidth = 5 * u;
+      g.strokeStyle = PAPER;
+      g.stroke();
+      g.beginPath();
+      g.arc(x, y, r * z * 0.66, 0, 7);
+      g.fillStyle = INK;
+      g.fill();
+      if (n.end) {
+        g.beginPath();
+        g.lineWidth = 9 * u;
+        g.strokeStyle = 'rgba(255,253,243,.3)';
+        g.arc(x, y, r * 1.28, 0, 7);
+        g.stroke();
+        if (n.holding) {
+          g.beginPath();
+          g.strokeStyle = SUN;
+          g.arc(x, y, r * 1.28, -Math.PI / 2, -Math.PI / 2 + 6.283 * clamp((game.t - n.t) / (n.te - n.t)));
+          g.stroke();
+        }
+      }
+      g.font = F(900, r * 0.72);
+      g.textAlign = 'center';
+      g.textBaseline = 'middle';
+      g.fillStyle = PAPER;
+      g.fillText(n.end ? (n.holding ? '按住' : '长') : n.num, x, y + r * 0.03);
+      if (!n.holding && !miss) {
+        const k = 1 + Math.max(0, p) * 2.1;
+        g.lineWidth = (3 + 3 * (1 - clamp(p))) * u;
+        g.strokeStyle = Math.abs(n.t - game.t) < WIN.perfect ? SUN : c;
+        g.beginPath();
+        g.arc(x, y, r * k + 2 * u, 0, 7);
+        g.stroke();
+      }
+      g.globalAlpha = 1;
+    }
+    this.hitFx(game, (n) => [n.x * W, n.y * H], r * 3.4);
+    this.gauge(game, W / 2 - 170 * u, H - 34 * u, 340 * u);
   }
 }

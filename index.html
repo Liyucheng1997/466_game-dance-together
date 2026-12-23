@@ -1,15 +1,19 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>星律舞团 BeatStar</title>
-<link rel="stylesheet" href="/src/ui/style.css" />
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+  <meta name="theme-color" content="#10122e" />
+  <meta name="description" content="星律舞团：八首原创歌曲、四座场馆、五位舞者的 3D 节奏舞蹈游戏，打开网页就能玩。" />
+  <title>星律舞团 BeatStar</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M10 0h54L54 64H0z' fill='%2310122e'/%3E%3Cpath d='M33 9l6.4 15.200 16.400 1.400-12.500 10.800 3.800 16-14.100-8.500-14.100 8.500 3.800-16L10.200 25.600l16.400-1.400z' fill='%23ffe14d'/%3E%3C/svg%3E" />
 </head>
 <body>
-<canvas id="gl"></canvas>
-<canvas id="hud"></canvas>
-<div id="ui"></div>
-<script type="module" src="/src/main.js"></script>
+  <canvas id="gl"></canvas>
+  <canvas id="hud"></canvas>
+  <div id="ui"></div>
+  <div id="toasts" role="status"></div>
+  <div id="boot"><b>星律舞团</b><div><i></i></div><p>灯光、音响、舞者就位中</p></div>
+  <script type="module" src="/src/main.js"></script>
 </body>
 </html>

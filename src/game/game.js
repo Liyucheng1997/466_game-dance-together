@@ -1,379 +1,395 @@
-// 游戏核心：时钟、输入判定、计分、舞蹈反馈
-import { buildClassicChart, buildRhythmChart, OPP } from './chart.js';
-import { MOVE_POOLS } from '../scene/dances.js';
+// 演出核心：时钟、判定、计分、FEVER、团内排名、舞蹈反馈
+import { BeatMap, buildChart, OPP } from './chart.js';
 
-export const WIN = { perfect: 0.045, great: 0.09, cool: 0.135, bad: 0.18 };
-const BASE = { perfect: 1000, great: 700, cool: 400, bad: 150, miss: 0 };
-const ACC = { perfect: 1, great: 0.85, cool: 0.6, bad: 0.25, miss: 0 };
+export const WIN = { perfect: 0.045, great: 0.09, cool: 0.13, bad: 0.17 };
+export const ACC = { perfect: 1, great: 0.8, cool: 0.5, bad: 0.2, miss: 0 };
+const FEVER_GAIN = { perfect: 1, great: 0.65, cool: 0.3, bad: 0, miss: -1.6 };
+const LANE = { KeyD: 0, KeyF: 1, KeyJ: 2, KeyK: 3, ArrowLeft: 0, ArrowDown: 1, ArrowUp: 2, ArrowRight: 3, Digit1: 0, Digit2: 1, Digit3: 2, Digit4: 3 };
+const DIR = { ArrowLeft: 0, ArrowDown: 1, ArrowUp: 2, ArrowRight: 3, KeyA: 0, KeyS: 1, KeyW: 2, KeyD: 3, Numpad4: 0, Numpad2: 1, Numpad8: 2, Numpad6: 3 };
 
-const KEYMAP = {
-  ArrowLeft: 0, ArrowDown: 1, ArrowUp: 2, ArrowRight: 3,
-  Numpad4: 0, Numpad2: 1, Numpad8: 2, Numpad6: 3,
-  KeyA: 0, KeyS: 1, KeyW: 2, KeyD: 3,
-  KeyJ: 0, KeyK: 1, KeyI: 2, KeyL: 3,
-};
-
-export function judgeOf(dt) {
+const judge = (dt, k = 1) => {
   const a = Math.abs(dt);
-  if (a <= WIN.perfect) return 'perfect';
-  if (a <= WIN.great) return 'great';
-  if (a <= WIN.cool) return 'cool';
-  if (a <= WIN.bad) return 'bad';
-  return null;
+  return a <= WIN.perfect * k ? 'perfect' : a <= WIN.great * k ? 'great' : a <= WIN.cool * k ? 'cool' : a <= WIN.bad * k ? 'bad' : null;
+};
+export function gradeOf(acc, allPerfect) {
+  return allPerfect ? 'SSS' : acc >= 0.965 ? 'SS' : acc >= 0.92 ? 'S' : acc >= 0.84 ? 'A' : acc >= 0.7 ? 'B' : acc >= 0.52 ? 'C' : 'D';
 }
 
 export class Game {
-  constructor({ player, stage, song, meta, buffer, mode, diff, settings, onEnd }) {
-    Object.assign(this, { player, stage, song, meta, buffer, mode, diff, settings, onEnd });
-    this.spb = meta.spb;
-    this.lead = meta.lead;
+  constructor({ player, stage, song, map, buffer, mode, diff, settings, rivals, onEnd, auto = false }) {
+    Object.assign(this, { player, stage, song, map, buffer, mode, diff, settings, onEnd, auto });
+    this.bm = new BeatMap(map);
+    this.chart = buildChart(mode, song, this.bm, diff);
     this.stats = { perfect: 0, great: 0, cool: 0, bad: 0, miss: 0 };
+    this.early = 0;
+    this.late = 0;
     this.score = 0;
-    this.shownScore = 0;
+    this.shown = 0;
     this.combo = 0;
     this.maxCombo = 0;
-    this.chain = 0; // 连续 Perfect
-    this.fx = null; // 最近一次判定（供 HUD）
-    this.keyFlash = [0, 0, 0, 0, 0];
+    this.chain = 0;
+    this.gauge = 0;
+    this.fever = null;
+    this.fevers = 0;
+    this.fx = null;
+    this.hits = []; // HUD 用的命中动画
+    this.flash = [0, 0, 0, 0, 0];
     this.held = new Set();
     this.paused = false;
     this.ended = false;
-    this.finishResult = null;
-    this.events = [];
-    if (mode === 'classic') {
-      this.chart = buildClassicChart(song, meta, diff);
-      for (const r of this.chart.rounds) {
-        r.progress = 0;
-        r.done = false;
-        r.result = null;
-        r.shakeT = -9;
-      }
-      this.ri = 0;
-      this.totalNotes = this.chart.rounds.length;
-    } else {
-      this.chart = buildRhythmChart(song, meta, diff);
-      for (const n of this.chart.notes) {
-        n.done = false;
-        n.result = null;
-        n.holding = false;
-        n.t = this.timeOf(n.beat);
-        if (n.endBeat) n.endT = this.timeOf(n.endBeat);
-      }
-      this.ni = 0;
-      this.totalNotes = this.chart.notes.reduce((s, n) => s + (n.type === 'hold' ? 2 : 1), 0);
-      this.nextMoveBeat = 8;
-    }
-    this.endT = this.timeOf(meta.totalBeats) + 1.2;
     this.offset = (settings.offset || 0) / 1000;
+    this.ri = 0;
+    this.ni = 0;
+    if (mode === 'classic') this.W = this.chart.rounds.reduce((s, r) => s + this.weight(r), 0);
+    else this.W = this.chart.notes.reduce((s, n) => s + (n.end ? 2 : 1), 0);
+    this.done = 0;
+    this.accSum = 0;
+    // 队友对手：各有实力与波动
+    const base = { easy: 0.8, normal: 0.84, hard: 0.86 }[diff];
+    this.rivals = rivals.map((r, i) => ({ ...r, score: 0, skill: base + [0.075, 0.03, -0.02, -0.075][i % 4] + (Math.random() - 0.5) * 0.03, ph: Math.random() * 6 }));
+    this.endT = Math.min(map.dur - 0.05, this.bm.time(this.bm.n - 1) + 1.2);
+    this.lead = 2.4;
   }
 
-  timeOf(beat) {
-    return this.lead + beat * this.spb;
+  weight(r) {
+    return 4 + r.arrows.length + (r.finish ? 14 : 0);
   }
 
-  beatOf(t) {
-    return (t - this.lead) / this.spb;
-  }
-
-  // 当前（已补偿延迟的）歌曲时间
   now(perf) {
     return this.player.songTime(perf) - this.offset;
   }
 
   start() {
-    this.player.play(this.buffer, 0, 0.35);
-    this.startedAt = performance.now();
-    for (const d of this.stage.dancers) d.ctrl.play('groove', 0, 1);
+    this.player.play(this.buffer, 0, this.lead);
+    this.t = -this.lead;
+    this.beat = this.bm.beat(this.t);
+    this.stage.buildChoreo(this.song, this.map);
   }
 
-  // ---------------------------------------------------------------- 输入
+  // ------------------------------------------------------------ 输入
   keydown(e) {
-    if (this.paused || this.ended) return;
-    if (e.repeat) return;
+    if (this.paused || this.ended || e.repeat) return false;
     const t = this.now(e.timeStamp);
-    if (e.code === 'Space') {
-      this.keyFlash[4] = performance.now();
-      this.held.add('space');
-      if (this.mode === 'classic') this.classicSpace(t);
-      else this.rhythmKey('space', t);
-      return;
+    if (this.mode === 'classic') {
+      if (e.code === 'Space') return this.space(t), true;
+      const d = DIR[e.code];
+      if (d === undefined) return false;
+      this.arrow(d, t);
+      return true;
     }
-    const dir = KEYMAP[e.code];
-    if (dir === undefined) return;
-    this.keyFlash[dir] = performance.now();
-    this.held.add(dir);
-    if (this.mode === 'classic') this.classicArrow(dir, t);
-    else this.rhythmKey(dir, t);
+    if (this.mode === 'lanes') {
+      const l = LANE[e.code];
+      if (l === undefined) return false;
+      this.press(l, t);
+      return true;
+    }
+    if (['KeyZ', 'KeyX', 'Space'].includes(e.code) && this.mouse) {
+      this.pointer(this.mouse.x, this.mouse.y, t, 'key');
+      return true;
+    }
+    return false;
   }
 
   keyup(e) {
     if (this.ended) return;
     const t = this.now(e.timeStamp);
-    const k = e.code === 'Space' ? 'space' : KEYMAP[e.code];
-    if (k === undefined) return;
-    this.held.delete(k);
-    if (this.mode === 'rhythm') this.rhythmRelease(k, t);
+    if (this.mode === 'lanes' && LANE[e.code] !== undefined) this.release(LANE[e.code], t);
+    if (this.mode === 'bubble') this.releaseBubble('key', t);
   }
 
-  // ---------------------------------------------------------------- 经典模式
-  currentRound() {
-    return this.chart.rounds[this.ri];
+  space(t) {
+    this.flash[4] = performance.now();
+    const r = this.chart.rounds[this.ri];
+    if (!r || r.done) return;
+    const dt = t - r.t;
+    let j = judge(dt);
+    if (!j) {
+      if (dt < 0 && dt > -this.bm.spb * 1.4) this.fx = { judge: 'early', at: performance.now() };
+      return;
+    }
+    if (r.progress < r.arrows.length) j = 'miss';
+    this.resolve(r, j, dt);
   }
 
-  roundVisible(i, beat) {
-    const r = this.chart.rounds[i];
-    if (!r) return false;
-    if (i === 0) return beat >= r.startBeat - 2;
-    return this.chart.rounds[i - 1].done;
-  }
-
-  classicArrow(dir, t) {
-    const r = this.currentRound();
-    if (!r || r.done || !this.roundVisible(this.ri, this.beatOf(t))) return;
-    if (r.progress >= r.arrows.length) return;
+  arrow(d) {
+    this.flash[d] = performance.now();
+    const r = this.chart.rounds[this.ri];
+    if (!r || r.done || !this.visible(this.ri) || r.progress >= r.arrows.length) return;
     const a = r.arrows[r.progress];
-    const need = a.rev ? OPP[a.dir] : a.dir;
-    if (dir === need) {
+    if (d === (a.rev ? OPP[a.dir] : a.dir)) {
+      a.at = performance.now();
       r.progress++;
-      this.player.sfx(a.rev ? 'keyRev' : 'key');
-      if (r.progress === r.arrows.length) this.player.sfx('click');
+      if (r.progress === r.arrows.length) this.player.sfx('ready');
+      else this.player.sfx('key', 1, 1 + r.progress * 0.035);
     } else {
       r.progress = 0;
-      r.shakeT = performance.now();
+      r.shake = performance.now();
       this.player.sfx('wrong');
     }
   }
 
-  classicSpace(t) {
-    const r = this.currentRound();
-    if (!r || r.done) return;
-    const ht = this.timeOf(r.hitBeat);
-    const dt = t - ht;
-    if (Math.abs(dt) > WIN.bad) {
-      // 太早按空格：不判定，给出轻提示
-      if (dt < 0 && dt > -this.spb * 1.5) this.fx = { judge: 'early', at: performance.now() };
-      return;
-    }
-    let j = judgeOf(dt);
-    if (r.progress < r.arrows.length) j = 'miss';
-    this.resolveRound(r, j, dt);
+  visible(i) {
+    const r = this.chart.rounds[i];
+    return r && (this.beat >= r.start - (i ? 0.6 : 2) || (i > 0 && this.chart.rounds[i - 1].done));
   }
 
-  resolveRound(r, j, dt = 0) {
+  resolve(r, j, dt = 0) {
     r.done = true;
     r.result = j;
     this.ri++;
-    this.applyJudge(j, r.arrows.length, dt);
-    const beat = this.beatOf(this.now());
-    // 舞蹈反馈
-    const main = this.stage.main;
-    const levelTier = Math.min(3, Math.floor(((r.level - 3) / 7) * 4));
+    this.apply(j, dt, this.weight(r));
     if (r.finish) {
-      if (j === 'perfect' || j === 'great' || j === 'cool') {
-        this.finishResult = j;
-        this.score += j === 'perfect' ? 10000 : j === 'great' ? 6000 : 3000;
-        for (const d of this.stage.dancers) d.ctrl.play('finish', beat, 0.25);
+      this.finish = j;
+      if (j !== 'miss' && j !== 'bad') {
+        this.fx.finish = true;
         this.stage.effect('finish');
-        this.player.sfx('finish');
-        main.dancer.setExpression('happy', 4);
-        this.fx = { ...this.fx, finish: true };
-      } else {
-        this.finishResult = 'fail';
-        main.ctrl.play('stumble', beat, 0.3);
+        this.player.sfx('fever');
       }
-      return;
-    }
-    if (j === 'miss') {
-      main.ctrl.play('stumble', beat, 0.3);
-      main.dancer.setExpression('sad', 1.4);
-      this.pendingRecover = beat + 2;
-    } else {
-      const pool = MOVE_POOLS[j === 'bad' ? 0 : Math.max(0, levelTier)];
-      const name = j === 'bad' ? 'groove' : pool[Math.floor(Math.random() * pool.length)];
-      main.ctrl.play(name, beat, 0.5);
-      if (j === 'perfect') main.dancer.setExpression('happy', 1.2);
-      // 伴舞：Perfect/Great 时同步动作
-      this.stage.dancers.forEach((d, i) => {
-        if (i === 0) return;
-        d.ctrl.play(j === 'perfect' || j === 'great' ? name : 'groove', beat, 0.6);
-      });
     }
   }
 
-  // ---------------------------------------------------------------- 节奏模式
-  rhythmKey(k, t) {
-    const notes = this.chart.notes;
-    let best = null;
-    for (let i = this.ni; i < notes.length; i++) {
-      const n = notes[i];
+  press(l, t) {
+    this.flash[l] = performance.now();
+    this.held.add(l);
+    const N = this.chart.notes;
+    for (let i = this.ni; i < N.length; i++) {
+      const n = N[i];
       if (n.t - t > WIN.bad) break;
+      if (n.lane !== l || n.done || n.holding) continue;
+      const dt = t - n.t;
+      const j = judge(dt);
+      if (j) return this.hit(n, j, dt);
+    }
+    this.player.sfx('tap', 0.7);
+  }
+
+  hit(n, j, dt) {
+    this.hits.push({ n, j, at: performance.now() });
+    if (n.end) {
+      n.holding = true;
+      n.tick = Math.ceil(this.beat * 2) / 2;
+    } else n.done = true;
+    n.result = j;
+    this.apply(j, dt, 1);
+  }
+
+  release(l, t) {
+    this.held.delete(l);
+    for (let i = this.ni; i < this.chart.notes.length; i++) {
+      const n = this.chart.notes[i];
+      if (n.t > t + 0.5) break;
+      if (n.holding && n.lane === l) this.endHold(n, t);
+    }
+  }
+
+  endHold(n, t) {
+    n.holding = false;
+    n.done = true;
+    const left = n.te - t;
+    const j = left <= 0.16 ? 'perfect' : left <= 0.3 ? 'great' : 'miss';
+    if (j !== 'miss') this.hits.push({ n, j, at: performance.now() });
+    this.apply(j, 0, 1, j === 'perfect');
+  }
+
+  // 泡泡模式：屏幕归一化坐标
+  pointer(x, y, t, id) {
+    if (this.paused || this.ended) return;
+    const asp = innerWidth / innerHeight;
+    const rad = this.bubbleR || 0.075;
+    let best = null;
+    for (let i = this.ni; i < this.chart.notes.length; i++) {
+      const n = this.chart.notes[i];
+      if (n.t - t > WIN.bad * 1.25) break;
       if (n.done || n.holding) continue;
-      const match = k === 'space' ? n.type === 'space' : n.type !== 'space' && n.dir === k;
-      if (!match) continue;
-      if (Math.abs(n.t - t) <= WIN.bad) {
+      if (Math.hypot((n.x - x) * asp, n.y - y) < rad * 1.35) {
         best = n;
         break;
       }
     }
-    if (!best) {
-      this.player.sfx('tap');
-      return;
-    }
+    if (!best) return;
     const dt = t - best.t;
-    const j = judgeOf(dt);
-    if (best.type === 'hold') {
-      best.holding = true;
-      best.headResult = j;
-      this.applyJudge(j, 1, dt);
-    } else {
-      best.done = true;
-      best.result = j;
-      this.applyJudge(j, 1, dt);
-    }
-    best.hitAt = performance.now();
+    const j = judge(dt, 1.25);
+    if (!j) return;
+    best.by = id;
+    this.hit(best, j, dt);
   }
 
-  rhythmRelease(k, t) {
-    for (let i = this.ni; i < this.chart.notes.length; i++) {
-      const n = this.chart.notes[i];
-      if (n.t > t + 1) break;
-      if (n.holding && n.dir === k && n.type === 'hold') {
-        n.holding = false;
-        n.done = true;
-        const early = n.endT - t;
-        const j = early <= 0.12 ? 'perfect' : early <= 0.25 ? 'great' : 'miss';
-        n.result = j;
-        this.applyJudge(j, 1, 0, true);
-      }
-    }
+  releaseBubble(id, t) {
+    for (const n of this.chart.notes) if (n.holding && n.by === id) this.endHold(n, t);
   }
 
-  // ---------------------------------------------------------------- 共通
-  applyJudge(j, weight = 1, dt = 0, silent = false) {
+  // ------------------------------------------------------------ 判定结算
+  apply(j, dt, w, silent = false) {
     this.stats[j]++;
-    if (j === 'miss' || j === 'bad') {
-      if (j === 'miss') this.combo = 0;
-      this.chain = 0;
-    }
-    if (j !== 'miss') {
-      this.combo++;
-      this.maxCombo = Math.max(this.maxCombo, this.combo);
-    }
-    if (j === 'perfect') this.chain++;
-    else this.chain = 0;
-    const mult = this.mode === 'classic' ? 1 + 0.1 * weight : 1;
-    const comboMul = 1 + Math.min(this.combo, 100) * 0.01;
-    const chainMul = j === 'perfect' ? 1 + Math.min(this.chain - 1, 10) * 0.05 : 1;
-    this.score += Math.round(BASE[j] * mult * comboMul * chainMul);
-    this.fx = { judge: j, at: performance.now(), combo: this.combo, chain: this.chain, dt };
+    this.done += w;
+    this.accSum += w * ACC[j];
+    if (j === 'miss') this.combo = 0;
+    else this.combo++;
+    this.maxCombo = Math.max(this.maxCombo, this.combo);
+    this.chain = j === 'perfect' ? this.chain + 1 : 0;
+    if (dt && j !== 'perfect' && j !== 'miss') dt < 0 ? this.early++ : this.late++;
+    const unit = (900000 * w) / this.W;
+    const cb = (100000 * w) / this.W;
+    this.score += (unit * ACC[j] + cb * Math.min(1, this.combo / 30) * (j === 'miss' ? 0 : 1)) * (this.fever ? 1.3 : 1);
+    if (!this.fever) this.gauge = Math.max(0, Math.min(1, this.gauge + (FEVER_GAIN[j] * w) / (this.W * 0.16)));
+    this.fx = { judge: j, at: performance.now(), dt, combo: this.combo, chain: this.chain };
     if (!silent) this.player.sfx(j);
-    if (['perfect', 'great', 'cool'].includes(j)) this.stage.effect(j);
-    if (this.mode === 'rhythm' && j === 'miss') {
-      const beat = this.beatOf(this.now());
-      if (!this.stumbling) {
-        this.stage.main.ctrl.play('stumble', beat, 0.25);
-        this.stage.main.dancer.setExpression('sad', 1);
-        this.pendingRecover = beat + 1.5;
-      }
-    }
-    if (this.combo > 0 && this.combo % 50 === 0) this.stage.effect('confetti');
-  }
-
-  update() {
-    const t = this.now();
-    const beat = this.beatOf(t);
-    this.t = t;
-    this.beat = beat;
-    if (this.paused) return;
-    // 分数滚动
-    this.shownScore += (this.score - this.shownScore) * 0.2;
-    if (Math.abs(this.score - this.shownScore) < 1) this.shownScore = this.score;
-
-    if (this.pendingRecover && beat >= this.pendingRecover) {
-      this.pendingRecover = null;
-      this.stage.main.ctrl.play('groove', beat, 0.6);
-    }
-
-    if (this.mode === 'classic') {
-      const r = this.currentRound();
-      if (r && !r.done && t > this.timeOf(r.hitBeat) + WIN.bad) this.resolveRound(r, 'miss');
-      // 终结之后：欢呼
-      if (!r && this.finishResult && !this.cheered && beat > this.chart.rounds[this.chart.rounds.length - 1].hitBeat + 4) {
-        this.cheered = true;
-        const good = this.finishResult !== 'fail';
-        this.stage.dancers.forEach((d) => d.ctrl.play(good ? 'cheer' : 'groove', beat, 0.6));
+    this.stage.effect(this.mode === 'classic' ? j : j === 'perfect' ? (this.chain % 8 === 0 ? 'perfect' : 'tap') : j === 'great' ? 'tap' : '');
+    if (this.combo && this.combo % 50 === 0) this.stage.effect('confetti');
+    const M = this.stage.main;
+    if (!M) return;
+    if (j === 'miss') {
+      this.missRun = (this.missRun || 0) + 1;
+      M.dancer.setMood('sad', 1.4);
+      // 经典模式漏一回合、或连续漏 4 个音，主舞停下
+      if (this.mode === 'classic' || this.missRun >= 4) {
+        M.state.sadTo = 1;
+        M.state.setLoop('gLH_sBM_d17_mLH4_ch10', 0.5);
+        this.off = true;
       }
     } else {
-      const notes = this.chart.notes;
-      while (this.ni < notes.length && notes[this.ni].done) this.ni++;
-      for (let i = this.ni; i < notes.length; i++) {
-        const n = notes[i];
+      this.missRun = 0;
+      if (j === 'perfect' && this.song.mood !== 'cool' && (this.mode === 'classic' ? this.chain % 3 === 0 : this.combo % 24 === 0)) M.dancer.setMood('happy', 1.2);
+      if (this.off) {
+        this.off = false;
+        M.state.sadTo = 0;
+        M.state.setChoreo(M.state.choreo);
+      }
+    }
+  }
+
+  update(dt) {
+    if (this.paused) return;
+    const t = (this.t = this.now());
+    const beat = (this.beat = this.bm.beat(t));
+    this.shown += (this.score - this.shown) * Math.min(1, dt * 10);
+    const sec = this.bm.section(beat);
+    if (sec !== this.sec) {
+      this.sec = sec;
+      if (beat > 1 && (sec.type === 'chorus' || sec.type === 'drop')) this.stage.effect('drop');
+    }
+    // FEVER：能量满后在下一个小节线点燃，持续 8 小节
+    if (!this.fever && this.gauge >= 1 && beat > 0) {
+      if (this.armed === undefined) this.armed = Math.ceil((beat + 0.2) / 4) * 4;
+      if (beat >= this.armed) {
+        this.fever = { from: beat, to: this.armed + 32 };
+        this.armed = undefined;
+        this.fevers++;
+        this.stage.effect('fever');
+        this.stage.feverTo = 1;
+        this.player.sfx('fever');
+        this.feverAt = performance.now();
+      }
+    }
+    if (this.fever) {
+      this.gauge = Math.max(0, (this.fever.to - beat) / (this.fever.to - this.fever.from));
+      if (beat >= this.fever.to) {
+        this.fever = null;
+        this.gauge = 0;
+        this.stage.feverTo = 0;
+      }
+    }
+    if (this.mode === 'classic') {
+      const r = this.chart.rounds[this.ri];
+      if (r && t > r.t + WIN.bad) this.resolve(r, 'miss');
+    } else {
+      const N = this.chart.notes;
+      while (this.ni < N.length && N[this.ni].done) this.ni++;
+      for (let i = this.ni; i < N.length; i++) {
+        const n = N[i];
         if (n.t > t) break;
         if (n.holding) {
-          if (t >= n.endT) {
-            n.holding = false;
-            n.done = true;
-            n.result = 'perfect';
-            this.applyJudge('perfect', 1, 0, true);
-          }
+          if (t >= n.te) this.endHold(n, n.te);
           continue;
         }
-        if (!n.done && t > n.t + WIN.bad) {
+        if (!n.done && t > n.t + WIN.bad * (this.mode === 'bubble' ? 1.25 : 1)) {
           n.done = true;
           n.result = 'miss';
-          this.applyJudge('miss');
-          if (n.type === 'hold') this.applyJudge('miss', 1, 0, true);
+          this.apply('miss', 0, n.end ? 2 : 1);
         }
       }
-      // 舞蹈：每两小节换动作
-      if (beat >= this.nextMoveBeat && !this.pendingRecover) {
-        this.nextMoveBeat += 8;
-        const tier = this.combo < 10 ? 0 : this.combo < 30 ? 1 : this.combo < 60 ? 2 : 3;
-        const pool = MOVE_POOLS[tier];
-        const name = pool[Math.floor(Math.random() * pool.length)];
-        this.stage.dancers.forEach((d, i) => d.ctrl.play(i === 0 || tier >= 2 ? name : 'groove', beat, 0.6));
+    }
+    if (this.auto) this.autoplay(t);
+    // 对手得分
+    const p = this.done / this.W;
+    for (const r of this.rivals) {
+      const a = Math.min(0.995, r.skill + 0.03 * Math.sin(p * 9 + r.ph));
+      const to = 1e6 * p * a * 1.035;
+      r.score += (Math.max(r.score, to) - r.score) * Math.min(1, dt * 4);
+    }
+    if (t > this.endT) this.end();
+  }
+
+  autoplay(t) {
+    if (this.mode === 'classic') {
+      const r = this.chart.rounds[this.ri];
+      if (!r || !this.visible(this.ri)) return;
+      const k = Math.floor(((this.beat - r.start + 0.4) / (r.len - 1.6)) * r.arrows.length);
+      while (r.progress < Math.min(k, r.arrows.length)) {
+        const a = r.arrows[r.progress];
+        this.arrow(a.rev ? OPP[a.dir] : a.dir);
       }
-      if (beat > this.meta.totalBeats - 4 && !this.cheered) {
-        this.cheered = true;
-        this.stage.dancers.forEach((d) => d.ctrl.play('finish', beat, 0.4));
-        if (this.stats.miss === 0) this.stage.effect('finish');
+      if (t >= r.t - 0.004) this.space(t);
+    } else {
+      for (let i = this.ni; i < this.chart.notes.length; i++) {
+        const n = this.chart.notes[i];
+        if (n.t > t + 0.004) break;
+        if (!n.done && !n.holding) {
+          this.flash[n.lane] = performance.now();
+          this.hit(n, 'perfect', 0);
+        }
       }
     }
-    if (t > this.endT && !this.ended) this.end();
+  }
+
+  ranking() {
+    const me = { me: true, id: this.settings.dancer, score: this.score };
+    return [me, ...this.rivals].sort((a, b) => b.score - a.score);
+  }
+
+  mouth() {
+    const M = this.map.mouth;
+    const t = this.t + 0.05;
+    let i = this.mi || 0;
+    if (M[i] && M[i][0] > t) i = 0;
+    while (i < M.length - 1 && M[i + 1][0] <= t) i++;
+    this.mi = i;
+    const m = M[i];
+    if (!m || m[1] < 0 || m[0] > t) return null;
+    const nx = M[i + 1] ? M[i + 1][0] : m[0] + 0.4;
+    const a = t - m[0];
+    const amp = Math.min(1, a / 0.05) * Math.max(0.18, Math.min(1, (nx - t) / 0.07)) * Math.exp(-Math.max(0, a - 0.35) * 0.8);
+    return { [['aa', 'ih', 'ou', 'ee', 'oh'][m[1]]]: amp };
   }
 
   results() {
     const s = this.stats;
     const total = s.perfect + s.great + s.cool + s.bad + s.miss;
-    const acc = total ? (s.perfect * ACC.perfect + s.great * ACC.great + s.cool * ACC.cool + s.bad * ACC.bad) / total : 0;
-    let grade = 'D';
-    if (total && s.perfect === total) grade = 'SS';
-    else if (acc >= 0.93) grade = 'S';
-    else if (acc >= 0.85) grade = 'A';
-    else if (acc >= 0.72) grade = 'B';
-    else if (acc >= 0.55) grade = 'C';
-    return { stats: { ...s }, total, acc, grade, score: this.score, maxCombo: this.maxCombo, full: s.miss === 0 && total > 0, finish: this.finishResult };
+    const acc = this.done ? this.accSum / this.done : 0;
+    const rank = this.ranking().findIndex((r) => r.me) + 1;
+    return { stats: { ...s }, total, acc, grade: gradeOf(acc, total > 0 && s.perfect === total), score: Math.round(this.score), maxCombo: this.maxCombo, full: s.miss === 0 && total > 0, fevers: this.fevers, rank, ranking: this.ranking().map((r) => ({ ...r, score: Math.round(r.score) })), early: this.early, late: this.late, finish: this.finish };
   }
 
   end() {
+    if (this.ended) return;
     this.ended = true;
-    this.player.fadeOut(1.2);
-    this.onEnd && this.onEnd(this.results());
+    this.stage.feverTo = 0;
+    this.onEnd(this.results());
   }
 
   async pause() {
-    if (this.ended) return;
     this.paused = true;
-    await this.player.pause();
+    await this.player.ctx.suspend();
   }
 
   async resume() {
-    this.paused = false;
     await this.player.resume();
+    this.paused = false;
   }
 
   quit() {
     this.ended = true;
+    this.stage.feverTo = 0;
     this.player.stop();
   }
 }
